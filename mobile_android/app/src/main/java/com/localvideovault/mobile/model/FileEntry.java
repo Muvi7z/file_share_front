@@ -20,6 +20,7 @@ public class FileEntry {
     public final long sizeBytes;
     public final String modifiedAt;
     public final boolean image;
+    public final String fileNameLower;
 
     private FileEntry(Type type, SharedFolder folder, VideoFile video, JSONObject file) {
         this.type = type;
@@ -27,15 +28,46 @@ public class FileEntry {
         this.video = video;
         fileId = file == null ? "" : file.optString("id");
         String name = file == null ? "" : file.optString("name");
-        String ext = file == null ? "" : file.optString("extension").trim().replaceFirst("^\\.+", "");
+        String ext = file == null ? "" : stripLeadingDots(file.optString("extension").trim());
         int dot = name.lastIndexOf('.');
         extension = (ext.isEmpty() && dot > 0 ? name.substring(dot + 1) : ext).toLowerCase(Locale.ROOT);
-        fileName = extension.isEmpty() || name.toLowerCase(Locale.ROOT).endsWith("." + extension)
-            ? name : name + "." + extension;
+        String nameLower = name.toLowerCase(Locale.ROOT);
+        if (extension.isEmpty() || nameLower.endsWith("." + extension)) {
+            fileName = name;
+            fileNameLower = nameLower;
+        } else {
+            fileName = name + "." + extension;
+            fileNameLower = nameLower + "." + extension;
+        }
         sizeBytes = file == null ? 0 : file.optLong("sizeBytes");
         modifiedAt = file == null ? "" : file.optString("modifiedAt");
         image = file != null && (file.optString("mimeType").startsWith("image/")
-            || extension.matches("avif|bmp|gif|jpe?g|png|svg|webp"));
+            || isImageExtension(extension));
+    }
+
+    private static String stripLeadingDots(String value) {
+        int start = 0;
+        int len = value.length();
+        while (start < len && value.charAt(start) == '.') {
+            start++;
+        }
+        return start == 0 ? value : value.substring(start);
+    }
+
+    private static boolean isImageExtension(String ext) {
+        switch (ext) {
+            case "avif":
+            case "bmp":
+            case "gif":
+            case "jpg":
+            case "jpeg":
+            case "png":
+            case "svg":
+            case "webp":
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static FileEntry folder(SharedFolder folder) {

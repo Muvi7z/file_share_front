@@ -951,6 +951,19 @@ library {
   repo_index {
   }
 }
+library {
+  maven_library {
+    groupId: "com.google.zxing"
+    artifactId: "core"
+    version: "3.5.3"
+  }
+  digests {
+    sha256: "\215\200d\301co\332\357q\211\335\220U\307\325\231P\250\224\n\022\362)9VDn\303\301\t\375\202"
+  }
+  repo_index {
+    value: 1
+  }
+}
 library_dependencies {
   library_dep_index: 1
   library_dep_index: 7
@@ -1496,6 +1509,7 @@ module_dependencies {
   dependency_index: 77
   dependency_index: 70
   dependency_index: 71
+  dependency_index: 79
 }
 repositories {
   maven_repo {

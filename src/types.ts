@@ -114,11 +114,9 @@ export type TVOpenMode = "replace" | "append" | "sync" | "stop";
 
 export type CmdOpenOnTV = {
   deviceId: string;
+  fromDevice?: TVDevice;
   mode: TVOpenMode;
   entries: TVEntry[];
-  fromDeviceId?: string;
-  fromDeviceName?: string;
-  senderName?: string;
 };
 
 export type TVQueueItem = {

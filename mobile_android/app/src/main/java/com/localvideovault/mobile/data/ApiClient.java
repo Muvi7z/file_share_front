@@ -65,7 +65,15 @@ public class ApiClient {
             .getSharedPreferences(COOKIE_PREFS_NAME, Context.MODE_PRIVATE);
         this.cookieJar = new PersistentCookieJar(cookiePrefs);
 
-        this.client = new OkHttpClient.Builder()
+        okhttp3.Cache httpCache = null;
+        try {
+            java.io.File cacheDir = new java.io.File(context.getApplicationContext().getCacheDir(), "vault_http_cache");
+            httpCache = new okhttp3.Cache(cacheDir, 48L * 1024L * 1024L);
+        } catch (Exception ignored) {
+            // Continue without disk cache if storage is unavailable.
+        }
+
+        OkHttpClient.Builder clientBuilder = new OkHttpClient.Builder()
             .cookieJar(cookieJar)
             .retryOnConnectionFailure(true)
             .connectTimeout(3, TimeUnit.SECONDS)
@@ -79,8 +87,21 @@ public class ApiClient {
                         .build();
                 }
                 return chain.proceed(original);
-            })
-            .build();
+            });
+        if (httpCache != null) {
+            clientBuilder.cache(httpCache);
+        }
+        this.client = clientBuilder.build();
+    }
+
+    public void clearHttpCache() {
+        try {
+            if (client.cache() != null) {
+                client.cache().evictAll();
+            }
+        } catch (Exception ignored) {
+            // Best-effort cache eviction.
+        }
     }
 
     public void setAuthExpiredListener(AuthExpiredListener listener) {
@@ -122,6 +143,27 @@ public class ApiClient {
         return postEmpty("/auth/me");
     }
 
+    public JSONObject startQrAuth(String deviceId, String deviceName, String deviceType) throws Exception {
+        JSONObject payload = new JSONObject();
+        payload.put("id", deviceId == null ? "" : deviceId);
+        payload.put("name", deviceName == null ? "" : deviceName);
+        payload.put("type", deviceType == null ? "tv" : deviceType);
+        return postJson("/auth/qr/start", payload);
+    }
+
+    public JSONObject pollQrAuth(String deviceCode) throws Exception {
+        JSONObject payload = new JSONObject();
+        payload.put("deviceCode", deviceCode == null ? "" : deviceCode);
+        return postJson("/auth/qr/poll", payload);
+    }
+
+    public String resolveQrApproveUrl(String approveUrl, long code) {
+        if (approveUrl != null && !approveUrl.trim().isEmpty()) {
+            return approveUrl.trim();
+        }
+        return serverBaseUrl + "/?tvAuth=" + code;
+    }
+
     public JSONObject postEmpty(String path) throws Exception {
         Request request = withAuth(new Request.Builder().url(apiUrl(path)))
             .post(RequestBody.create("", JSON))
@@ -156,6 +198,10 @@ public class ApiClient {
 
     public boolean hasFallbackEndpoint() {
         return !fallbackApiBaseUrl.isEmpty() && !fallbackApiBaseUrl.equals(primaryApiBaseUrl);
+    }
+
+    public String getServerBaseUrl() {
+        return serverBaseUrl == null ? "" : serverBaseUrl;
     }
 
     public OkHttpClient webSocketClient() {
@@ -360,7 +406,9 @@ public class ApiClient {
         return path.endsWith("/auth/login")
             || path.endsWith("/auth/register")
             || path.endsWith("/auth/refresh")
-            || path.endsWith("/auth/logout");
+            || path.endsWith("/auth/logout")
+            || path.endsWith("/auth/qr/start")
+            || path.endsWith("/auth/qr/poll");
     }
 
     private Request rebaseRequest(Request request, String fromServer, String toServer) {

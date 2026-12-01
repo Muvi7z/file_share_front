@@ -10,6 +10,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -55,6 +57,10 @@ import androidx.media3.ui.PlayerView;
 
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
 import com.localvideovault.mobile.data.ApiClient;
 import com.localvideovault.mobile.data.VaultHlsPlaylistParser;
 import com.localvideovault.mobile.data.VaultRepository;
@@ -71,8 +77,10 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -116,12 +124,30 @@ public class MainActivity extends AppCompatActivity {
 
     private final VaultRepository repository = new VaultRepository();
     private final ExecutorService posterExecutor = Executors.newFixedThreadPool(3);
-    private final LruCache<String, Bitmap> posterCache = new LruCache<String, Bitmap>(24 * 1024) {
+    private final Map<String, List<java.lang.ref.WeakReference<ImageView>>> inFlightPosters = new java.util.HashMap<>();
+    private static final ThreadLocal<byte[]> POSTER_DECODE_BUFFER = new ThreadLocal<byte[]>() {
+        @Override
+        protected byte[] initialValue() {
+            return new byte[16 * 1024];
+        }
+    };
+    private final LruCache<String, Bitmap> posterCache = new LruCache<String, Bitmap>(32 * 1024) {
         @Override
         protected int sizeOf(String key, Bitmap value) {
             return Math.max(1, value.getByteCount() / 1024);
         }
     };
+    private float cachedDensity = 0f;
+    private Boolean cachedIsTelevision = null;
+    private android.content.SharedPreferences videoProgressPrefs = null;
+    private int renderGeneration = 0;
+    private final SimpleDateFormat tvClockFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
+    private final Date tvClockDate = new Date();
+    private long lastHudPosSec = -1L;
+    private long lastHudDurSec = -1L;
+    private long lastHudClockMin = -1L;
+    private long lastHudFinishMin = -1L;
+    private long lastHudSleepRemMin = -99L;
     private ApiClient apiClient;
     private LinearLayout root;
     private LinearLayout content;
@@ -139,6 +165,57 @@ public class MainActivity extends AppCompatActivity {
     private boolean isAdmin = false;
     private String accountLogin = "";
     private String loginReturnPage = "videos";
+    private String settingsReturnPage = "videos";
+    private String settingsSection = "interface"; // interface | player | device | account
+    private LinearLayout settingsDetailContainer = null;
+    private boolean isUpdatingSettingsPane = false;
+    private final Map<String, View> settingsCategoryViews = new java.util.HashMap<>();
+    private String lastRenderedPage = "";
+    private boolean loginUsePasswordForm = false;
+    private final Handler qrHandler = new Handler(Looper.getMainLooper());
+    private String qrDeviceCode = "";
+    private long qrNumericCode = -1L;
+    private String qrApproveUrl = "";
+    private long qrExpiresAtMs = 0L;
+    private String qrState = "idle"; // idle | loading | ready | expired | error | approved
+    private String qrErrorMessage = "";
+    private Bitmap qrBitmap = null;
+    private int qrSessionGeneration = 0;
+    private int qrConsecutivePollErrors = 0;
+    private boolean qrPollInFlight = false;
+    private TextView qrTimerTextView = null;
+    private TextView qrStatusTextView = null;
+    private final Runnable qrPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!"login".equals(page) || loginUsePasswordForm || !"ready".equals(qrState)) {
+                return;
+            }
+            if (qrExpiresAtMs > 0L && System.currentTimeMillis() >= qrExpiresAtMs) {
+                markQrExpired();
+                return;
+            }
+            if (!qrPollInFlight && !qrDeviceCode.isEmpty()) {
+                pollQrAuthOnce(qrSessionGeneration, qrDeviceCode);
+            }
+            qrHandler.postDelayed(this, 2500L);
+        }
+    };
+    private final Runnable qrCountdownRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!"login".equals(page) || loginUsePasswordForm || !"ready".equals(qrState)) {
+                return;
+            }
+            long remainingMs = qrExpiresAtMs - System.currentTimeMillis();
+            if (remainingMs <= 0L) {
+                markQrExpired();
+                return;
+            }
+            updateQrTimerLabel(remainingMs);
+            qrHandler.postDelayed(this, 1000L);
+        }
+    };
     private boolean isLoading = false;
     private boolean isEntriesLoading = false;
     private boolean hasLoadedEntries = false;
@@ -268,7 +345,8 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             updateTvPlayerProgressUi();
-            playerView.postDelayed(this, 350L);
+            long nextDelayMs = (tvHudVisible || playerStatsVisible) ? 350L : 1000L;
+            playerView.postDelayed(this, nextDelayMs);
         }
     };
     private final Runnable upNextCountdownRunnable = new Runnable() {
@@ -334,6 +412,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        cachedDensity = getResources().getDisplayMetrics().density;
+        videoProgressPrefs = getSharedPreferences("video_progress", MODE_PRIVATE);
         apiClient = new ApiClient(this);
         apiClient.setAuthExpiredListener(() -> runOnUiThread(() -> {
             if (!accountLogin.isEmpty() || isAdmin) {
@@ -370,10 +450,27 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        cachedDensity = getResources().getDisplayMetrics().density;
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (wsClient != null) {
             wsClient.reconnectIfDisconnected();
+        }
+        if ("login".equals(page) && !loginUsePasswordForm) {
+            if ("ready".equals(qrState)) {
+                if (qrExpiresAtMs > 0L && System.currentTimeMillis() >= qrExpiresAtMs) {
+                    markQrExpired();
+                } else {
+                    scheduleQrLoops();
+                }
+            } else if ("idle".equals(qrState)) {
+                startQrAuthSession();
+            }
         }
     }
 
@@ -424,6 +521,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onStop() {
+        stopQrAuthPolling(false);
         saveCurrentVideoProgress(false);
         if (player != null) player.pause();
         super.onStop();
@@ -431,6 +529,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        stopQrAuthPolling(true);
         if (wsClient != null) {
             wsClient.stop();
             wsClient = null;
@@ -478,7 +577,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         if ("admin".equals(page) || "settings".equals(page) || "account".equals(page)) {
-            page = "videos";
+            page = settingsReturnPage == null || settingsReturnPage.isEmpty() ? "videos" : settingsReturnPage;
             render();
             return;
         }
@@ -1000,9 +1099,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void render() {
-        if ("settings".equals(page) && !isAdmin) page = "videos";
-        if ("admin".equals(page) && !isAdmin) page = accountLogin.isEmpty() ? "login" : "account";
-        if ("account".equals(page) && accountLogin.isEmpty()) page = "login";
+        renderGeneration++;
+        if ("admin".equals(page) || "account".equals(page)) {
+            settingsSection = "account";
+            page = "settings";
+        }
+        if (!"login".equals(page)) {
+            stopQrAuthPolling(true);
+        } else if (!"login".equals(lastRenderedPage)) {
+            loginUsePasswordForm = !isTvLayout();
+            stopQrAuthPolling(true);
+        }
+        lastRenderedPage = page;
         releasePlayer();
         pendingTvFocus = null;
         pendingTvFallbackFocus = null;
@@ -1088,14 +1196,10 @@ public class MainActivity extends AppCompatActivity {
         root.addView(mainScrollView, new LinearLayout.LayoutParams(-1, 0, 1));
         renderHeader();
 
-        if ("admin".equals(page)) {
-            renderAdminPage();
-        } else if ("settings".equals(page)) {
+        if ("settings".equals(page)) {
             renderSettingsPage();
         } else if ("login".equals(page)) {
             renderLoginPage();
-        } else if ("account".equals(page)) {
-            renderAccountPage();
         } else {
             renderSearchAndMode();
             if (isLoading) {
@@ -1165,14 +1269,14 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout videosButton = navRailButton("Видео", "videos", R.drawable.ic_video_tv);
         LinearLayout filesButton = navRailButton("Файлы", "files", R.drawable.ic_folder_tv);
-        LinearLayout adminButton = navRailButton(accountNavLabel(), accountNavPage(), R.drawable.ic_admin_tv);
+        LinearLayout settingsButton = navRailButton("Настройки", "settings", R.drawable.ic_settings_tv);
 
-        videosButton.setNextFocusUpId(adminButton.getId());
+        videosButton.setNextFocusUpId(settingsButton.getId());
         videosButton.setNextFocusDownId(filesButton.getId());
         filesButton.setNextFocusUpId(videosButton.getId());
-        filesButton.setNextFocusDownId(adminButton.getId());
-        adminButton.setNextFocusUpId(filesButton.getId());
-        adminButton.setNextFocusDownId(videosButton.getId());
+        filesButton.setNextFocusDownId(settingsButton.getId());
+        settingsButton.setNextFocusUpId(filesButton.getId());
+        settingsButton.setNextFocusDownId(videosButton.getId());
 
         rail.addView(videosButton);
         addSpace(rail, 8);
@@ -1181,16 +1285,7 @@ public class MainActivity extends AppCompatActivity {
         View spacer = new View(this);
         rail.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1));
 
-        rail.addView(adminButton);
-        if (isAdmin) {
-            LinearLayout settingsButton = navRailButton("Настройки", "settings", R.drawable.ic_admin_tv);
-            videosButton.setNextFocusUpId(settingsButton.getId());
-            adminButton.setNextFocusDownId(settingsButton.getId());
-            settingsButton.setNextFocusUpId(adminButton.getId());
-            settingsButton.setNextFocusDownId(videosButton.getId());
-            addSpace(rail, 8);
-            rail.addView(settingsButton);
-        }
+        rail.addView(settingsButton);
 
         FrameLayout.LayoutParams railParams = new FrameLayout.LayoutParams(dp(TV_NAV_COLLAPSED_WIDTH_DP), -1, Gravity.LEFT);
         railParams.setMargins(dp(14), dp(14), 0, dp(14));
@@ -1256,7 +1351,7 @@ public class MainActivity extends AppCompatActivity {
             ? ACCENT
             : (selected ? ACCENT_SOFT : Color.TRANSPARENT);
         // Full capsule pill (999dp radius, zero border)
-        button.setBackground(makeMaterialSurfaceDrawable(background, 0, 999, 0));
+        updateSurfaceDrawable(button, background, 0, 999, 0);
         title.setTextColor(hasFocus ? DARK : (selected ? Color.WHITE : MUTED));
         icon.setColorFilter(hasFocus ? DARK : (selected ? ACCENT : MUTED));
         button.setElevation(hasFocus ? dp(10) : 0);
@@ -1350,7 +1445,14 @@ public class MainActivity extends AppCompatActivity {
         addInlineSpace(header, 10);
 
         TextView accountBtn = toolbarPillButton(accountLogin.isEmpty() ? "Войти" : accountLogin);
-        accountBtn.setOnClickListener(v -> openNavigationPage(accountNavPage()));
+        accountBtn.setOnClickListener(v -> {
+            if (accountLogin.isEmpty()) {
+                openNavigationPage("login");
+            } else {
+                settingsSection = "account";
+                openNavigationPage("settings");
+            }
+        });
         header.addView(accountBtn, new LinearLayout.LayoutParams(-2, dp(40)));
 
         content.addView(header);
@@ -1367,13 +1469,9 @@ public class MainActivity extends AppCompatActivity {
 
     private String pageTitle() {
         if ("login".equals(page)) return "Вход";
-        if ("account".equals(page)) return "Мой аккаунт";
         if ("settings".equals(page)) return "Настройки";
         if ("files".equals(page)) {
             return "Все файлы";
-        }
-        if ("admin".equals(page)) {
-            return "Админка";
         }
         return "Видео";
     }
@@ -1487,7 +1585,11 @@ public class MainActivity extends AppCompatActivity {
             .setSingleChoiceItems(FILE_TYPES, fileTypeFilter, (dialog, index) -> {
                 fileTypeFilter = index;
                 dialog.dismiss();
-                render();
+                if ("settings".equals(page)) {
+                    refreshSettingsView();
+                } else {
+                    render();
+                }
             })
             .setNegativeButton("Отмена", null)
             .show());
@@ -1517,7 +1619,7 @@ public class MainActivity extends AppCompatActivity {
             if (hasFocus) {
                 allowFocusOverflow(button, null);
             }
-            button.setBackground(makeMaterialSurfaceDrawable(hasFocus ? ACCENT : CARD, 0, 999, 0));
+            updateSurfaceDrawable(button, hasFocus ? ACCENT : CARD, 0, 999, 0);
             button.setColorFilter(hasFocus ? DARK : TEXT);
             button.setElevation(hasFocus ? dp(8) : 0);
         });
@@ -1554,7 +1656,11 @@ public class MainActivity extends AppCompatActivity {
                     .putBoolean("sortAscending", sortAscending)
                     .apply();
                 dialog.dismiss();
-                render();
+                if ("settings".equals(page)) {
+                    refreshSettingsView();
+                } else {
+                    render();
+                }
             });
         });
         dialog.show();
@@ -1586,7 +1692,7 @@ public class MainActivity extends AppCompatActivity {
             allowFocusOverflow(button, null);
         }
         int bg = hasFocus ? ACCENT : (selected ? ACCENT_SOFT : Color.TRANSPARENT);
-        button.setBackground(makeMaterialSurfaceDrawable(bg, 0, 999, 0));
+        updateSurfaceDrawable(button, bg, 0, 999, 0);
         button.setColorFilter(hasFocus ? DARK : (selected ? ACCENT : MUTED));
         button.setElevation(hasFocus ? dp(6) : 0);
     }
@@ -1604,12 +1710,53 @@ public class MainActivity extends AppCompatActivity {
         if ("grid".equals(viewMode)) {
             renderVideoGrid(list, listPanel);
         } else {
-            for (VideoFile video : list) {
-                View card = videoCard(video, false);
+            renderVideoListBatched(list, listPanel);
+        }
+    }
+
+    private void renderVideoListBatched(List<VideoFile> list, LinearLayout listPanel) {
+        final int generation = renderGeneration;
+        final int total = list.size();
+        int initialCount = 18;
+        if (shouldRestoreListPosition && returnFocusedVideoId != null) {
+            for (int i = 0; i < total; i++) {
+                if (returnFocusedVideoId.equals(list.get(i).id)) {
+                    initialCount = Math.max(initialCount, i + 8);
+                    break;
+                }
+            }
+        }
+        int firstBatchEnd = Math.min(total, initialCount);
+        for (int i = 0; i < firstBatchEnd; i++) {
+            View card = videoCard(list.get(i), false);
+            rememberTvFocus(card);
+            listPanel.addView(card);
+        }
+        if (firstBatchEnd < total) {
+            scheduleNextVideoListBatch(list, listPanel, firstBatchEnd, generation);
+        }
+    }
+
+    private void scheduleNextVideoListBatch(
+        List<VideoFile> list,
+        LinearLayout listPanel,
+        int startIndex,
+        int generation
+    ) {
+        listPanel.post(() -> {
+            if (generation != renderGeneration || listPanel.getWindowToken() == null) {
+                return;
+            }
+            int end = Math.min(list.size(), startIndex + 16);
+            for (int i = startIndex; i < end; i++) {
+                View card = videoCard(list.get(i), false);
                 rememberTvFocus(card);
                 listPanel.addView(card);
             }
-        }
+            if (end < list.size()) {
+                scheduleNextVideoListBatch(list, listPanel, end, generation);
+            }
+        });
     }
 
     private void renderCollectionHeading(int count) {
@@ -1668,7 +1815,7 @@ public class MainActivity extends AppCompatActivity {
         row.setClipChildren(false);
         row.setClipToPadding(false);
         row.setPadding(0, 0, 0, 0);
-        int allCount = repository.getVideos("all", "").size();
+        int allCount = repository.getTotalEnabledVideoCount();
         TextView all = chip("Все видео  " + allCount, "all".equals(selectedFolderId));
         all.setOnClickListener(v -> {
             selectedFolderId = "all";
@@ -1716,32 +1863,73 @@ public class MainActivity extends AppCompatActivity {
         if ("grid".equals(viewMode)) {
             renderEntryGrid(entries, listPanel);
         } else {
-            for (FileEntry entry : entries) {
-                View card = entryCard(entry, false);
-                rememberTvFocus(card);
-                listPanel.addView(card);
-            }
+            renderEntryListBatched(entries, listPanel);
         }
     }
 
+    private void renderEntryListBatched(List<FileEntry> entries, LinearLayout listPanel) {
+        final int generation = renderGeneration;
+        final int total = entries.size();
+        int initialCount = 18;
+        if (shouldRestoreListPosition && returnFocusedVideoId != null) {
+            for (int i = 0; i < total; i++) {
+                FileEntry entry = entries.get(i);
+                if (entry.video != null && returnFocusedVideoId.equals(entry.video.id)) {
+                    initialCount = Math.max(initialCount, i + 8);
+                    break;
+                }
+            }
+        }
+        int firstBatchEnd = Math.min(total, initialCount);
+        for (int i = 0; i < firstBatchEnd; i++) {
+            View card = entryCard(entries.get(i), false);
+            rememberTvFocus(card);
+            listPanel.addView(card);
+        }
+        if (firstBatchEnd < total) {
+            scheduleNextEntryListBatch(entries, listPanel, firstBatchEnd, generation);
+        }
+    }
+
+    private void scheduleNextEntryListBatch(
+        List<FileEntry> entries,
+        LinearLayout listPanel,
+        int startIndex,
+        int generation
+    ) {
+        listPanel.post(() -> {
+            if (generation != renderGeneration || listPanel.getWindowToken() == null) {
+                return;
+            }
+            int end = Math.min(entries.size(), startIndex + 16);
+            for (int i = startIndex; i < end; i++) {
+                View card = entryCard(entries.get(i), false);
+                rememberTvFocus(card);
+                listPanel.addView(card);
+            }
+            if (end < entries.size()) {
+                scheduleNextEntryListBatch(entries, listPanel, end, generation);
+            }
+        });
+    }
+
     private List<FileEntry> filterEntries(List<FileEntry> entries, String searchQuery) {
-        String normalized = searchQuery == null ? "" : searchQuery.trim().toLowerCase();
-        List<FileEntry> result = new ArrayList<>();
-        for (FileEntry entry : entries) {
+        String normalized = searchQuery == null ? "" : searchQuery.trim().toLowerCase(Locale.ROOT);
+        boolean hasQuery = !normalized.isEmpty();
+        List<FileEntry> result = new ArrayList<>(entries.size());
+        for (int i = 0, n = entries.size(); i < n; i++) {
+            FileEntry entry = entries.get(i);
             if (entry.type == FileEntry.Type.FOLDER && entry.folder != null) {
-                String haystack = (entry.folder.name + " " + entry.folder.path).toLowerCase();
-                if (haystack.contains(normalized)) {
+                if (!hasQuery || entry.folder.matchesQuery(normalized)) {
                     result.add(entry);
                 }
             } else if (entry.video != null && (fileTypeFilter == 0 || fileTypeFilter == 3)) {
-                String haystack = (entry.video.title + " " + entry.video.folderName + " " + entry.video.codec + " "
-                    + entry.video.resolution + " " + entry.video.path).toLowerCase();
-                if (haystack.contains(normalized)) {
+                if (!hasQuery || entry.video.matchesFileQuery(normalized)) {
                     result.add(entry);
                 }
             } else if (entry.type == FileEntry.Type.FILE
                 && (fileTypeFilter == 3 || (fileTypeFilter == 2 && entry.image) || (fileTypeFilter == 1 && !entry.image))
-                && entry.fileName.toLowerCase(Locale.ROOT).contains(normalized)) {
+                && (!hasQuery || entry.fileNameLower.contains(normalized))) {
                 result.add(entry);
             }
         }
@@ -1749,29 +1937,79 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private List<VideoFile> sortVideos(List<VideoFile> videos) {
+        int size = videos.size();
+        if (size <= 1) {
+            return new ArrayList<>(videos);
+        }
         List<VideoFile> result = new ArrayList<>(videos);
+        final boolean byDate = "date".equals(sortField);
+        if (!byDate && size > 12) {
+            final Map<String, java.text.CollationKey> keys = new java.util.HashMap<>(size * 2);
+            for (int i = 0; i < size; i++) {
+                String t = safeText(result.get(i).title);
+                if (!keys.containsKey(t)) {
+                    keys.put(t, nameCollator.getCollationKey(t));
+                }
+            }
+            Collections.sort(result, (left, right) -> {
+                java.text.CollationKey k1 = keys.get(safeText(left.title));
+                java.text.CollationKey k2 = keys.get(safeText(right.title));
+                int cmp = (k1 != null && k2 != null) ? k1.compareTo(k2) : nameCollator.compare(safeText(left.title), safeText(right.title));
+                return sortAscending ? cmp : -cmp;
+            });
+            return result;
+        }
         Collections.sort(result, (left, right) -> {
-            int comparison = "date".equals(sortField)
-                ? compareDates(left.modifiedAt, right.modifiedAt)
-                : compareNames(left.title, right.title);
-            return comparison != 0 ? comparison : nameCollator.compare(left.title, right.title);
+            if (byDate) {
+                int comparison = compareDates(left.modifiedAt, right.modifiedAt);
+                return comparison != 0 ? comparison : nameCollator.compare(safeText(left.title), safeText(right.title));
+            }
+            return compareNames(left.title, right.title);
         });
         return result;
     }
 
     private List<FileEntry> sortEntries(List<FileEntry> entries) {
+        int size = entries.size();
+        if (size <= 1) {
+            return new ArrayList<>(entries);
+        }
         List<FileEntry> result = new ArrayList<>(entries);
+        final boolean byDate = "date".equals(sortField);
+        if (!byDate && size > 12) {
+            final Map<String, java.text.CollationKey> keys = new java.util.HashMap<>(size * 2);
+            for (int i = 0; i < size; i++) {
+                String t = safeText(entryName(result.get(i)));
+                if (!keys.containsKey(t)) {
+                    keys.put(t, nameCollator.getCollationKey(t));
+                }
+            }
+            Collections.sort(result, (left, right) -> {
+                boolean leftIsFolder = left.type == FileEntry.Type.FOLDER;
+                boolean rightIsFolder = right.type == FileEntry.Type.FOLDER;
+                if (leftIsFolder != rightIsFolder) {
+                    return leftIsFolder ? -1 : 1;
+                }
+                String n1 = safeText(entryName(left));
+                String n2 = safeText(entryName(right));
+                java.text.CollationKey k1 = keys.get(n1);
+                java.text.CollationKey k2 = keys.get(n2);
+                int cmp = (k1 != null && k2 != null) ? k1.compareTo(k2) : nameCollator.compare(n1, n2);
+                return sortAscending ? cmp : -cmp;
+            });
+            return result;
+        }
         Collections.sort(result, (left, right) -> {
             boolean leftIsFolder = left.type == FileEntry.Type.FOLDER;
             boolean rightIsFolder = right.type == FileEntry.Type.FOLDER;
             if (leftIsFolder != rightIsFolder) {
                 return leftIsFolder ? -1 : 1;
             }
-
-            int comparison = "date".equals(sortField)
-                ? compareDates(entryDate(left), entryDate(right))
-                : compareNames(entryName(left), entryName(right));
-            return comparison != 0 ? comparison : nameCollator.compare(entryName(left), entryName(right));
+            if (byDate) {
+                int comparison = compareDates(entryDate(left), entryDate(right));
+                return comparison != 0 ? comparison : nameCollator.compare(safeText(entryName(left)), safeText(entryName(right)));
+            }
+            return compareNames(entryName(left), entryName(right));
         });
         return result;
     }
@@ -1883,48 +2121,149 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void renderVideoGrid(List<VideoFile> videos, LinearLayout parent) {
-        int columns = gridColumns();
+        final int columns = gridColumns();
+        final int total = videos.size();
+        final int generation = renderGeneration;
+        int initialRows = 6;
+        if (shouldRestoreListPosition && returnFocusedVideoId != null) {
+            for (int i = 0; i < total; i++) {
+                if (returnFocusedVideoId.equals(videos.get(i).id)) {
+                    initialRows = Math.max(initialRows, (i / columns) + 3);
+                    break;
+                }
+            }
+        }
+        int firstBatchEnd = Math.min(total, initialRows * columns);
+        appendVideoGridSlice(videos, parent, 0, firstBatchEnd, columns);
+        if (firstBatchEnd < total) {
+            scheduleNextVideoGridBatch(videos, parent, firstBatchEnd, columns, generation);
+        }
+    }
+
+    private void appendVideoGridSlice(
+        List<VideoFile> videos,
+        LinearLayout parent,
+        int startIndex,
+        int endIndex,
+        int columns
+    ) {
+        int rowBottomMargin = isTvLandscape() ? 12 : (isTvLayout() ? 14 : 10);
+        int cellGap = dp(9);
+        int rowPadTop = dp(6);
+        int rowPadBottom = dp(8);
         LinearLayout row = null;
-        for (int i = 0; i < videos.size(); i++) {
+        for (int i = startIndex; i < endIndex; i++) {
             int column = i % columns;
             if (column == 0) {
                 row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setClipChildren(false);
                 row.setClipToPadding(false);
-                row.setPadding(0, dp(6), 0, dp(8));
-                parent.addView(withBottomMargin(row, isTvLandscape() ? 12 : (isTvLayout() ? 14 : 10)));
+                row.setPadding(0, rowPadTop, 0, rowPadBottom);
+                parent.addView(withBottomMargin(row, rowBottomMargin));
             }
             View card = videoCard(videos.get(i), true);
             rememberTvFocus(card);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
-            params.setMargins(column == 0 ? 0 : dp(9), 0, column == columns - 1 ? 0 : dp(9), 0);
+            params.setMargins(column == 0 ? 0 : cellGap, 0, column == columns - 1 ? 0 : cellGap, 0);
             row.addView(card, params);
         }
-        fillGridTail(row, videos.size(), columns);
+        if (endIndex == videos.size()) {
+            fillGridTail(row, videos.size(), columns);
+        }
+    }
+
+    private void scheduleNextVideoGridBatch(
+        List<VideoFile> videos,
+        LinearLayout parent,
+        int startIndex,
+        int columns,
+        int generation
+    ) {
+        parent.post(() -> {
+            if (generation != renderGeneration || parent.getWindowToken() == null) {
+                return;
+            }
+            int end = Math.min(videos.size(), startIndex + columns * 4);
+            appendVideoGridSlice(videos, parent, startIndex, end, columns);
+            if (end < videos.size()) {
+                scheduleNextVideoGridBatch(videos, parent, end, columns, generation);
+            }
+        });
     }
 
     private void renderEntryGrid(List<FileEntry> entries, LinearLayout parent) {
-        int columns = gridColumns();
+        final int columns = gridColumns();
+        final int total = entries.size();
+        final int generation = renderGeneration;
+        int initialRows = 6;
+        if (shouldRestoreListPosition && returnFocusedVideoId != null) {
+            for (int i = 0; i < total; i++) {
+                FileEntry entry = entries.get(i);
+                if (entry.video != null && returnFocusedVideoId.equals(entry.video.id)) {
+                    initialRows = Math.max(initialRows, (i / columns) + 3);
+                    break;
+                }
+            }
+        }
+        int firstBatchEnd = Math.min(total, initialRows * columns);
+        appendEntryGridSlice(entries, parent, 0, firstBatchEnd, columns);
+        if (firstBatchEnd < total) {
+            scheduleNextEntryGridBatch(entries, parent, firstBatchEnd, columns, generation);
+        }
+    }
+
+    private void appendEntryGridSlice(
+        List<FileEntry> entries,
+        LinearLayout parent,
+        int startIndex,
+        int endIndex,
+        int columns
+    ) {
+        int rowBottomMargin = isTvLandscape() ? 12 : (isTvLayout() ? 14 : 10);
+        int cellGap = dp(9);
+        int rowPadTop = dp(6);
+        int rowPadBottom = dp(8);
         LinearLayout row = null;
-        for (int i = 0; i < entries.size(); i++) {
+        for (int i = startIndex; i < endIndex; i++) {
             int column = i % columns;
             if (column == 0) {
                 row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setClipChildren(false);
                 row.setClipToPadding(false);
-                row.setPadding(0, dp(6), 0, dp(8));
-                parent.addView(withBottomMargin(row, isTvLandscape() ? 12 : (isTvLayout() ? 14 : 10)));
+                row.setPadding(0, rowPadTop, 0, rowPadBottom);
+                parent.addView(withBottomMargin(row, rowBottomMargin));
             }
             FileEntry entry = entries.get(i);
             View card = entryCard(entry, true);
             rememberTvFocus(card);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
-            params.setMargins(column == 0 ? 0 : dp(9), 0, column == columns - 1 ? 0 : dp(9), 0);
+            params.setMargins(column == 0 ? 0 : cellGap, 0, column == columns - 1 ? 0 : cellGap, 0);
             row.addView(card, params);
         }
-        fillGridTail(row, entries.size(), columns);
+        if (endIndex == entries.size()) {
+            fillGridTail(row, entries.size(), columns);
+        }
+    }
+
+    private void scheduleNextEntryGridBatch(
+        List<FileEntry> entries,
+        LinearLayout parent,
+        int startIndex,
+        int columns,
+        int generation
+    ) {
+        parent.post(() -> {
+            if (generation != renderGeneration || parent.getWindowToken() == null) {
+                return;
+            }
+            int end = Math.min(entries.size(), startIndex + columns * 4);
+            appendEntryGridSlice(entries, parent, startIndex, end, columns);
+            if (end < entries.size()) {
+                scheduleNextEntryGridBatch(entries, parent, end, columns, generation);
+            }
+        });
     }
 
     private View entryCard(FileEntry entry, boolean compact) {
@@ -2271,28 +2610,70 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        synchronized (inFlightPosters) {
+            List<java.lang.ref.WeakReference<ImageView>> waiters = inFlightPosters.get(posterUrl);
+            if (waiters != null) {
+                waiters.add(new java.lang.ref.WeakReference<>(image));
+                return;
+            }
+            waiters = new ArrayList<>(2);
+            waiters.add(new java.lang.ref.WeakReference<>(image));
+            inFlightPosters.put(posterUrl, waiters);
+        }
+
         posterExecutor.execute(() -> {
-            try (Response response = apiClient.client().newCall(new Request.Builder().url(posterUrl).build()).execute()) {
-                if (!response.isSuccessful() || response.body() == null) {
-                    return;
-                }
-                byte[] posterBytes = response.body().bytes();
-                Bitmap bitmap = decodePoster(posterBytes);
-                if (bitmap == null) {
-                    return;
-                }
-                posterCache.put(posterUrl, bitmap);
-                runOnUiThread(() -> {
-                    Object tag = image.getTag();
-                    if (posterUrl.equals(tag)) {
-                        image.setImageBitmap(bitmap);
-                        image.animate().alpha(1f).setDuration(160).start();
+            Bitmap decoded = posterCache.get(posterUrl);
+            try {
+                if (decoded == null && hasActivePosterWaiter(posterUrl)) {
+                    Request req = apiClient.request(posterUrl);
+                    try (Response response = apiClient.client().newCall(req).execute()) {
+                        if (response.isSuccessful() && response.body() != null) {
+                            byte[] posterBytes = response.body().bytes();
+                            decoded = decodePoster(posterBytes);
+                            if (decoded != null) {
+                                posterCache.put(posterUrl, decoded);
+                            }
+                        }
                     }
-                });
+                }
             } catch (Exception ignored) {
                 // Keep the neutral poster placeholder when an image cannot be loaded.
             }
+
+            final Bitmap bitmap = decoded;
+            final List<java.lang.ref.WeakReference<ImageView>> waiters;
+            synchronized (inFlightPosters) {
+                waiters = inFlightPosters.remove(posterUrl);
+            }
+            if (bitmap == null || waiters == null || waiters.isEmpty()) {
+                return;
+            }
+            runOnUiThread(() -> {
+                for (int i = 0, n = waiters.size(); i < n; i++) {
+                    ImageView target = waiters.get(i).get();
+                    if (target != null && posterUrl.equals(target.getTag())) {
+                        target.setImageBitmap(bitmap);
+                        target.animate().alpha(1f).setDuration(140L).start();
+                    }
+                }
+            });
         });
+    }
+
+    private boolean hasActivePosterWaiter(String posterUrl) {
+        synchronized (inFlightPosters) {
+            List<java.lang.ref.WeakReference<ImageView>> waiters = inFlightPosters.get(posterUrl);
+            if (waiters == null) {
+                return false;
+            }
+            for (int i = 0, n = waiters.size(); i < n; i++) {
+                ImageView target = waiters.get(i).get();
+                if (target != null && posterUrl.equals(target.getTag())) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private void confirmMediaDelete(String name, String route) {
@@ -2361,6 +2742,8 @@ public class MainActivity extends AppCompatActivity {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inSampleSize = sampleSize;
         options.inPreferredConfig = Bitmap.Config.RGB_565;
+        options.inScaled = false;
+        options.inTempStorage = POSTER_DECODE_BUFFER.get();
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
     }
 
@@ -2567,33 +2950,159 @@ public class MainActivity extends AppCompatActivity {
         return card;
     }
 
-    private void renderAdminPage() {
-        LinearLayout form = card();
-        form.setPadding(dp(20), dp(20), dp(20), dp(20));
-        form.addView(text("Добавить сетевую или локальную папку", 16, Color.WHITE, true));
-        addSpace(form, 12);
-        EditText path = input("Путь к папке", "D:\\Video");
-        form.addView(path, new LinearLayout.LayoutParams(-1, dp(46)));
-        addSpace(form, 12);
-        TextView add = actionButton("Добавить папку", CARD_ELEVATED, TEXT);
-        add.setOnClickListener(v -> addFolder(path.getText().toString()));
-        form.addView(add, new LinearLayout.LayoutParams(-1, dp(46)));
-        content.addView(withBottomMargin(form, 14));
-
-        for (SharedFolder folder : repository.getFolders()) {
-            content.addView(adminFolderCard(folder));
-        }
-
-        TextView logout = actionButton("Выйти из аккаунта", CARD, TEXT);
-        logout.setOnClickListener(v -> logout());
-        content.addView(withBottomMargin(logout, 12));
-    }
-
     private void renderLoginPage() {
+        qrTimerTextView = null;
+        qrStatusTextView = null;
+
         FrameLayout wrapper = new FrameLayout(this);
         wrapper.setClipChildren(false);
         wrapper.setClipToPadding(false);
-        wrapper.setPadding(0, dp(isTvLandscape() ? 18 : 8), 0, dp(18));
+        wrapper.setPadding(0, dp(isTvLandscape() ? 14 : 8), 0, dp(18));
+
+        if (!loginUsePasswordForm) {
+            if ("idle".equals(qrState)) {
+                startQrAuthSession();
+            }
+
+            LinearLayout form = card();
+            form.setPadding(dp(28), dp(26), dp(28), dp(26));
+
+            boolean horizontalQrLayout = isTvLandscape();
+            LinearLayout body = new LinearLayout(this);
+            body.setOrientation(horizontalQrLayout ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+            body.setGravity(Gravity.CENTER_VERTICAL);
+
+            // Left / Top: QR code surface
+            FrameLayout qrContainer = new FrameLayout(this);
+            int qrBoxSize = dp(horizontalQrLayout ? 236 : 220);
+            qrContainer.setBackground(makeMaterialSurfaceDrawable(
+                "ready".equals(qrState) && qrBitmap != null ? Color.WHITE : CARD_ELEVATED,
+                0,
+                18,
+                0
+            ));
+            qrContainer.setPadding(dp(12), dp(12), dp(12), dp(12));
+
+            if ("ready".equals(qrState) && qrBitmap != null) {
+                ImageView qrImage = new ImageView(this);
+                qrImage.setImageBitmap(qrBitmap);
+                qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                qrContainer.addView(qrImage, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+            } else if ("loading".equals(qrState) || "idle".equals(qrState)) {
+                ProgressBar progress = new ProgressBar(this);
+                qrContainer.addView(progress, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+            } else {
+                TextView stateText = text(
+                    "expired".equals(qrState) ? "QR-код истёк" : "Нет QR-кода",
+                    15,
+                    MUTED,
+                    true
+                );
+                stateText.setGravity(Gravity.CENTER);
+                qrContainer.addView(stateText, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            }
+
+            LinearLayout.LayoutParams qrContainerParams = new LinearLayout.LayoutParams(qrBoxSize, qrBoxSize);
+            qrContainerParams.gravity = Gravity.CENTER_HORIZONTAL;
+            if (horizontalQrLayout) {
+                qrContainerParams.rightMargin = dp(28);
+            } else {
+                qrContainerParams.bottomMargin = dp(18);
+            }
+            body.addView(qrContainer, qrContainerParams);
+
+            // Right / Bottom: Info, 6-digit code, timer & buttons
+            LinearLayout infoCol = new LinearLayout(this);
+            infoCol.setOrientation(LinearLayout.VERTICAL);
+
+            infoCol.addView(text("Вход по QR-коду", 22, Color.WHITE, true));
+            addSpace(infoCol, 8);
+            TextView instructions = text(
+                "1. Наведите камеру телефона на QR-код или откройте «Настройки → Аккаунт → Войти на ТВ»\n"
+                    + "2. Подтвердите вход на телефоне — ТВ войдёт автоматически",
+                13,
+                MUTED,
+                false
+            );
+            instructions.setLineSpacing(dp(2), 1.12f);
+            infoCol.addView(instructions);
+            addSpace(infoCol, 14);
+
+            if ("ready".equals(qrState) && qrNumericCode >= 0L) {
+                LinearLayout codeBox = new LinearLayout(this);
+                codeBox.setOrientation(LinearLayout.VERTICAL);
+                codeBox.setBackground(makeMaterialSurfaceDrawable(ACCENT_SOFT, 0, 14, 0));
+                codeBox.setPadding(dp(16), dp(12), dp(16), dp(12));
+
+                codeBox.addView(text("КОД ДЛЯ РУЧНОГО ВВОДА", 11, MUTED, true));
+                addSpace(codeBox, 2);
+                TextView codeView = text(formatQrDisplayCode(qrNumericCode), 28, ACCENT_LIGHT, true);
+                codeView.setLetterSpacing(0.12f);
+                codeBox.addView(codeView);
+
+                infoCol.addView(codeBox, new LinearLayout.LayoutParams(-1, -2));
+                addSpace(infoCol, 10);
+
+                long remainingMs = Math.max(0L, qrExpiresAtMs - System.currentTimeMillis());
+                qrTimerTextView = text(formatQrCountdownLabel(remainingMs), 13, TEXT, false);
+                infoCol.addView(qrTimerTextView);
+                addSpace(infoCol, 4);
+                qrStatusTextView = text("Ожидаем подтверждение с телефона…", 12, MUTED, false);
+                infoCol.addView(qrStatusTextView);
+                addSpace(infoCol, 16);
+            } else if ("loading".equals(qrState) || "idle".equals(qrState)) {
+                qrStatusTextView = text("Создаём сессию QR-входа…", 14, MUTED, false);
+                infoCol.addView(qrStatusTextView);
+                addSpace(infoCol, 16);
+            } else if ("expired".equals(qrState)) {
+                qrStatusTextView = text("Срок действия кода истёк. Нажмите «Обновить QR-код».", 14, ACCENT_LIGHT, false);
+                infoCol.addView(qrStatusTextView);
+                addSpace(infoCol, 16);
+            } else if ("error".equals(qrState)) {
+                qrStatusTextView = text(
+                    qrErrorMessage.isEmpty() ? "Не удалось получить QR-код." : qrErrorMessage,
+                    14,
+                    ACCENT_LIGHT,
+                    false
+                );
+                infoCol.addView(qrStatusTextView);
+                addSpace(infoCol, 16);
+            }
+
+            TextView refreshQrBtn = actionButton(
+                "ready".equals(qrState) ? "Обновить QR-код" : "Получить новый QR-код",
+                "expired".equals(qrState) || "error".equals(qrState) ? ACCENT : CARD_ELEVATED,
+                "expired".equals(qrState) || "error".equals(qrState) ? DARK : TEXT
+            );
+            refreshQrBtn.setOnClickListener(v -> startQrAuthSession());
+            infoCol.addView(refreshQrBtn, new LinearLayout.LayoutParams(-1, dp(46)));
+            addSpace(infoCol, 10);
+
+            TextView usePasswordBtn = actionButton("Войти по логину и паролю", CARD_ELEVATED, TEXT);
+            usePasswordBtn.setOnClickListener(v -> {
+                stopQrAuthPolling(true);
+                loginUsePasswordForm = true;
+                render();
+            });
+            infoCol.addView(usePasswordBtn, new LinearLayout.LayoutParams(-1, dp(46)));
+
+            LinearLayout.LayoutParams infoParams = horizontalQrLayout
+                ? new LinearLayout.LayoutParams(0, -2, 1f)
+                : new LinearLayout.LayoutParams(-1, -2);
+            body.addView(infoCol, infoParams);
+
+            form.addView(body, new LinearLayout.LayoutParams(-1, -2));
+
+            if (pendingTvFocus == null) {
+                pendingTvFocus = refreshQrBtn;
+            }
+
+            int maxWidth = horizontalQrLayout ? dp(720) : (isTvLayout() ? dp(480) : -1);
+            FrameLayout.LayoutParams formParams = new FrameLayout.LayoutParams(maxWidth, -2, Gravity.CENTER_HORIZONTAL);
+            wrapper.addView(form, formParams);
+            content.addView(wrapper);
+            return;
+        }
 
         LinearLayout form = card();
         form.setPadding(dp(28), dp(26), dp(28), dp(26));
@@ -2624,6 +3133,14 @@ public class MainActivity extends AppCompatActivity {
         TextView register = actionButton("Создать аккаунт", CARD_ELEVATED, TEXT);
         register.setOnClickListener(v -> registerWithApi(login.getText().toString(), password.getText().toString()));
         form.addView(register, new LinearLayout.LayoutParams(-1, dp(48)));
+        addSpace(form, 10);
+        TextView switchToQr = actionButton("Войти по QR-коду", ACCENT_SOFT, ACCENT_LIGHT);
+        switchToQr.setOnClickListener(v -> {
+            loginUsePasswordForm = false;
+            qrState = "idle";
+            render();
+        });
+        form.addView(switchToQr, new LinearLayout.LayoutParams(-1, dp(48)));
 
         int maxWidth = isTvLayout() ? dp(440) : -1;
         FrameLayout.LayoutParams formParams = new FrameLayout.LayoutParams(maxWidth, -2, Gravity.CENTER_HORIZONTAL);
@@ -2631,51 +3148,1135 @@ public class MainActivity extends AppCompatActivity {
         content.addView(wrapper);
     }
 
-    private void renderSettingsPage() {
-        LinearLayout preferences = card();
-        preferences.setPadding(dp(20), dp(20), dp(20), dp(20));
-        preferences.addView(text("Оформление и интерфейс", 16, Color.WHITE, true));
-        addSpace(preferences, 4);
-        preferences.addView(text("Современная тёмная тема Video Vault", 13, MUTED, false));
-        addSpace(preferences, 14);
+    private void startQrAuthSession() {
+        stopQrAuthPolling(false);
+        final int generation = ++qrSessionGeneration;
+        qrState = "loading";
+        qrErrorMessage = "";
+        qrDeviceCode = "";
+        qrNumericCode = -1L;
+        qrApproveUrl = "";
+        qrExpiresAtMs = 0L;
+        qrBitmap = null;
+        qrConsecutivePollErrors = 0;
 
-        TextView defaultView = actionButton(
-            "grid".equals(viewMode) ? "Вид списка · Плитка" : "Вид списка · Список",
-            CARD_ELEVATED,
-            TEXT
-        );
-        defaultView.setOnClickListener(v -> {
-            viewMode = "grid".equals(viewMode) ? "list" : "grid";
-            getPreferences(MODE_PRIVATE).edit().putString("viewMode", viewMode).apply();
-            render();
-        });
-        preferences.addView(defaultView, new LinearLayout.LayoutParams(-1, dp(46)));
+        if ("login".equals(page) && !loginUsePasswordForm) {
+            qrHandler.post(() -> {
+                if (generation == qrSessionGeneration && "login".equals(page) && !loginUsePasswordForm) {
+                    render();
+                }
+            });
+        }
 
-        addSpace(preferences, 8);
-        TextView sortPref = actionButton("Сортировка · " + sortButtonLabel(), CARD_ELEVATED, TEXT);
-        sortPref.setOnClickListener(v -> showSortDialog());
-        preferences.addView(sortPref, new LinearLayout.LayoutParams(-1, dp(46)));
+        final String deviceId = vaultDeviceId;
+        final String deviceName = vaultDeviceName.isEmpty() ? "Android TV" : vaultDeviceName;
+        final String deviceType = isTvLayout() ? "tv" : "mobile";
 
-        addSpace(preferences, 8);
-        TextView refreshBtn = actionButton("Обновить медиатеку", CARD_ELEVATED, TEXT);
-        refreshBtn.setOnClickListener(v -> refreshData());
-        preferences.addView(refreshBtn, new LinearLayout.LayoutParams(-1, dp(46)));
-
-        content.addView(withBottomMargin(preferences, 12));
-        renderAccountPage();
+        new Thread(() -> {
+            try {
+                JSONObject res = apiClient.startQrAuth(deviceId, deviceName, deviceType);
+                String nextDeviceCode = res.optString("deviceCode", "").trim();
+                long nextCode = res.optLong("code", -1L);
+                String nextApproveUrl = apiClient.resolveQrApproveUrl(res.optString("approveUrl", ""), nextCode);
+                long nextExpiresAtMs = parseIsoTimestampMs(res.optString("expiresAt", ""));
+                if (nextExpiresAtMs <= System.currentTimeMillis()) {
+                    nextExpiresAtMs = System.currentTimeMillis() + 180_000L;
+                }
+                if (nextDeviceCode.isEmpty() || nextCode < 0L) {
+                    throw new IllegalStateException("Сервер вернул некорректные данные QR-входа.");
+                }
+                Bitmap nextBitmap = generateQrBitmap(nextApproveUrl, 520);
+                final long finalExpiresAtMs = nextExpiresAtMs;
+                runOnUiThread(() -> {
+                    if (generation != qrSessionGeneration || !"login".equals(page) || loginUsePasswordForm) {
+                        return;
+                    }
+                    qrDeviceCode = nextDeviceCode;
+                    qrNumericCode = nextCode;
+                    qrApproveUrl = nextApproveUrl;
+                    qrExpiresAtMs = finalExpiresAtMs;
+                    qrBitmap = nextBitmap;
+                    qrState = "ready";
+                    qrErrorMessage = "";
+                    qrConsecutivePollErrors = 0;
+                    render();
+                    scheduleQrLoops();
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    if (generation != qrSessionGeneration || !"login".equals(page) || loginUsePasswordForm) {
+                        return;
+                    }
+                    qrState = "error";
+                    qrErrorMessage = safeText(error.getMessage()).isEmpty()
+                        ? "Не удалось создать QR-код. Проверьте соединение с сервером."
+                        : safeText(error.getMessage());
+                    render();
+                });
+            }
+        }).start();
     }
 
-    private void renderAccountPage() {
-        LinearLayout account = card();
-        account.setPadding(dp(20), dp(20), dp(20), dp(20));
-        account.addView(text("Аккаунт", 13, MUTED, false));
-        addSpace(account, 4);
-        account.addView(text(accountLogin.isEmpty() ? "Гость" : accountLogin, 18, Color.WHITE, true));
-        addSpace(account, 14);
-        TextView logout = actionButton("Выйти из аккаунта", CARD_ELEVATED, TEXT);
-        logout.setOnClickListener(v -> logout());
-        account.addView(logout, new LinearLayout.LayoutParams(-1, dp(46)));
-        content.addView(account);
+    private void scheduleQrLoops() {
+        qrHandler.removeCallbacks(qrPollRunnable);
+        qrHandler.removeCallbacks(qrCountdownRunnable);
+        qrHandler.postDelayed(qrPollRunnable, 2000L);
+        qrHandler.postDelayed(qrCountdownRunnable, 1000L);
+    }
+
+    private void stopQrAuthPolling(boolean resetState) {
+        qrHandler.removeCallbacks(qrPollRunnable);
+        qrHandler.removeCallbacks(qrCountdownRunnable);
+        qrPollInFlight = false;
+        qrTimerTextView = null;
+        qrStatusTextView = null;
+        if (resetState) {
+            qrSessionGeneration++;
+            qrState = "idle";
+            qrDeviceCode = "";
+            qrNumericCode = -1L;
+            qrApproveUrl = "";
+            qrExpiresAtMs = 0L;
+            qrBitmap = null;
+            qrErrorMessage = "";
+            qrConsecutivePollErrors = 0;
+        }
+    }
+
+    private void markQrExpired() {
+        stopQrAuthPolling(false);
+        qrSessionGeneration++;
+        qrState = "expired";
+        qrDeviceCode = "";
+        qrBitmap = null;
+        if ("login".equals(page) && !loginUsePasswordForm) {
+            render();
+        }
+    }
+
+    private void updateQrTimerLabel(long remainingMs) {
+        if (qrTimerTextView != null) {
+            qrTimerTextView.setText(formatQrCountdownLabel(remainingMs));
+        }
+    }
+
+    private String formatQrCountdownLabel(long remainingMs) {
+        long totalSec = Math.max(0L, (remainingMs + 999L) / 1000L);
+        long minutes = totalSec / 60L;
+        long seconds = totalSec % 60L;
+        return String.format(Locale.US, "Код действует: %02d:%02d", minutes, seconds);
+    }
+
+    private String formatQrDisplayCode(long code) {
+        if (code >= 0L && code < 1_000_000L) {
+            String padded = String.format(Locale.US, "%06d", code);
+            return padded.substring(0, 3) + " " + padded.substring(3);
+        }
+        return String.valueOf(code);
+    }
+
+    private void pollQrAuthOnce(int generation, String deviceCode) {
+        qrPollInFlight = true;
+        new Thread(() -> {
+            try {
+                JSONObject res = apiClient.pollQrAuth(deviceCode);
+                String status = res.optString("status", "").trim().toLowerCase(Locale.US);
+                if ("approved".equals(status)) {
+                    JSONObject userObj = res.optJSONObject("user");
+                    String nextLogin = userObj == null ? "" : userObj.optString("login", "").trim();
+                    String nextRole = userObj == null ? "" : userObj.optString("role", "").trim();
+                    if (nextLogin.isEmpty()) {
+                        try {
+                            JSONObject me = apiClient.fetchCurrentUser();
+                            nextLogin = me.optString("login", "").trim();
+                            nextRole = me.optString("role", "").trim();
+                        } catch (Exception ignored) {
+                            // Keep response values if /auth/me fails transiently.
+                        }
+                    }
+                    final String finalLogin = nextLogin.isEmpty() ? "Пользователь" : nextLogin;
+                    final boolean finalAdmin = "admin".equalsIgnoreCase(nextRole);
+                    apiClient.setAuthToken("");
+                    runOnUiThread(() -> {
+                        qrPollInFlight = false;
+                        if (generation != qrSessionGeneration) return;
+                        stopQrAuthPolling(true);
+                        accountLogin = finalLogin;
+                        isAdmin = finalAdmin;
+                        getPreferences(MODE_PRIVATE).edit()
+                            .putString("accountLogin", finalLogin)
+                            .putBoolean("isAdmin", finalAdmin)
+                            .apply();
+                        if ("login".equals(page)) {
+                            page = loginReturnPage;
+                        }
+                        loadError = "";
+                        showCastBanner("Вход выполнен", finalLogin, true);
+                        refreshData();
+                    });
+                    return;
+                }
+                runOnUiThread(() -> {
+                    qrPollInFlight = false;
+                    if (generation != qrSessionGeneration) return;
+                    qrConsecutivePollErrors = 0;
+                    if ("expired".equals(status)) {
+                        markQrExpired();
+                    } else if ("rejected".equals(status)) {
+                        stopQrAuthPolling(false);
+                        qrSessionGeneration++;
+                        qrState = "error";
+                        qrErrorMessage = "Вход отклонён на телефоне.";
+                        qrBitmap = null;
+                        if ("login".equals(page) && !loginUsePasswordForm) {
+                            render();
+                        }
+                    }
+                });
+            } catch (ApiClient.ApiResponseException error) {
+                runOnUiThread(() -> {
+                    qrPollInFlight = false;
+                    if (generation != qrSessionGeneration) return;
+                    qrConsecutivePollErrors++;
+                    if (error.status == 404 || error.status == 410 || qrConsecutivePollErrors >= 2) {
+                        markQrExpired();
+                    }
+                });
+            } catch (Exception ignored) {
+                runOnUiThread(() -> {
+                    qrPollInFlight = false;
+                    if (generation != qrSessionGeneration) return;
+                    if (qrExpiresAtMs > 0L && System.currentTimeMillis() >= qrExpiresAtMs) {
+                        markQrExpired();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private Bitmap generateQrBitmap(String content, int sizePx) throws Exception {
+        Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
+        hints.put(EncodeHintType.MARGIN, 1);
+        hints.put(EncodeHintType.CHARACTER_SET, "UTF-8");
+        BitMatrix matrix = new QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints);
+        int width = matrix.getWidth();
+        int height = matrix.getHeight();
+        int[] pixels = new int[width * height];
+        for (int y = 0; y < height; y++) {
+            int offset = y * width;
+            for (int x = 0; x < width; x++) {
+                pixels[offset + x] = matrix.get(x, y) ? Color.BLACK : Color.WHITE;
+            }
+        }
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+        return bitmap;
+    }
+
+    private long parseIsoTimestampMs(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return 0L;
+        String value = raw.trim();
+        // Strip sub-second fractional digits (e.g. .123456789) so SimpleDateFormat parses reliably on API 21+.
+        int dotIdx = value.indexOf('.');
+        if (dotIdx > 0) {
+            int tzIdx = value.indexOf('Z', dotIdx);
+            if (tzIdx < 0) tzIdx = value.indexOf('+', dotIdx);
+            if (tzIdx < 0) tzIdx = value.indexOf('-', dotIdx);
+            if (tzIdx > dotIdx) {
+                value = value.substring(0, dotIdx) + value.substring(tzIdx);
+            } else {
+                value = value.substring(0, dotIdx);
+            }
+        }
+        // Normalize trailing timezone "+08:00" -> "+0800" for SimpleDateFormat on older Android APIs.
+        if (value.length() >= 6) {
+            char sign = value.charAt(value.length() - 6);
+            if ((sign == '+' || sign == '-') && value.charAt(value.length() - 3) == ':') {
+                value = value.substring(0, value.length() - 3) + value.substring(value.length() - 2);
+            }
+        }
+        String[] patterns = {"yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ssZ"};
+        for (String pattern : patterns) {
+            try {
+                SimpleDateFormat fmt = new SimpleDateFormat(pattern, Locale.US);
+                if (pattern.endsWith("'Z'")) {
+                    fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                }
+                Date parsed = fmt.parse(value);
+                if (parsed != null) return parsed.getTime();
+            } catch (Exception ignored) {
+                // Try next pattern.
+            }
+        }
+        return 0L;
+    }
+
+    private void renderSettingsPage() {
+        settingsCategoryViews.clear();
+        settingsDetailContainer = null;
+
+        if (isTvLandscape()) {
+            renderTvSettingsLayout();
+        } else {
+            renderMobileSettingsLayout();
+        }
+    }
+
+    private void renderTvSettingsLayout() {
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        split.setClipChildren(false);
+        split.setClipToPadding(false);
+
+        int sidebarWidth = dp(264);
+        LinearLayout sidebar = new LinearLayout(this);
+        sidebar.setOrientation(LinearLayout.VERTICAL);
+        sidebar.setBackground(makeMaterialSurfaceDrawable(SURFACE, 0, 22, 0));
+        sidebar.setPadding(dp(12), dp(16), dp(12), dp(16));
+        sidebar.setElevation(dp(4));
+        sidebar.setClipChildren(false);
+        sidebar.setClipToPadding(false);
+
+        // Compact user profile header at top of category rail
+        LinearLayout profileHeader = new LinearLayout(this);
+        profileHeader.setOrientation(LinearLayout.HORIZONTAL);
+        profileHeader.setGravity(Gravity.CENTER_VERTICAL);
+        profileHeader.setPadding(dp(8), dp(4), dp(8), dp(14));
+        profileHeader.addView(buildAvatarCircle(40), new LinearLayout.LayoutParams(dp(40), dp(40)));
+        addInlineSpace(profileHeader, 12);
+
+        LinearLayout profileCopy = new LinearLayout(this);
+        profileCopy.setOrientation(LinearLayout.VERTICAL);
+        TextView profileName = text(accountLogin.isEmpty() ? "Гость" : accountLogin, 15, Color.WHITE, true);
+        profileName.setSingleLine(true);
+        profileName.setEllipsize(TextUtils.TruncateAt.END);
+        TextView profileRole = text(accountRoleLabel(), 11, MUTED, false);
+        profileRole.setSingleLine(true);
+        profileRole.setEllipsize(TextUtils.TruncateAt.END);
+        profileCopy.addView(profileName);
+        profileCopy.addView(profileRole);
+        profileHeader.addView(profileCopy, new LinearLayout.LayoutParams(0, -2, 1));
+        sidebar.addView(profileHeader);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.argb(22, 255, 255, 255));
+        LinearLayout.LayoutParams divParams = new LinearLayout.LayoutParams(-1, dp(1));
+        divParams.setMargins(dp(8), 0, dp(8), dp(12));
+        sidebar.addView(divider, divParams);
+
+        LinearLayout tabInterface = buildTvSettingsCategoryTab(
+            "interface", "Интерфейс", "Вид списка и сортировка", R.drawable.ic_tune_tv
+        );
+        LinearLayout tabPlayer = buildTvSettingsCategoryTab(
+            "player", "Плеер", "Автопереход и экран", R.drawable.ic_play_tv
+        );
+        LinearLayout tabDevice = buildTvSettingsCategoryTab(
+            "device", "Устройство и сеть", "Имя ТВ, сервер и кэш", R.drawable.ic_cast_tv
+        );
+        LinearLayout tabAccount = buildTvSettingsCategoryTab(
+            "account", "Аккаунт",
+            accountLogin.isEmpty() ? "Вход в медиатеку" : "Профиль и сессия",
+            R.drawable.ic_admin_tv
+        );
+
+        tabInterface.setNextFocusDownId(tabPlayer.getId());
+        tabPlayer.setNextFocusUpId(tabInterface.getId());
+        tabPlayer.setNextFocusDownId(tabDevice.getId());
+        tabDevice.setNextFocusUpId(tabPlayer.getId());
+        tabDevice.setNextFocusDownId(tabAccount.getId());
+        tabAccount.setNextFocusUpId(tabDevice.getId());
+
+        sidebar.addView(tabInterface);
+        addSpace(sidebar, 6);
+        sidebar.addView(tabPlayer);
+        addSpace(sidebar, 6);
+        sidebar.addView(tabDevice);
+        addSpace(sidebar, 6);
+        sidebar.addView(tabAccount);
+
+        LinearLayout.LayoutParams sidebarParams = new LinearLayout.LayoutParams(sidebarWidth, -2);
+        sidebarParams.rightMargin = dp(22);
+        split.addView(sidebar, sidebarParams);
+
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int availableRight = screenW - dp(TV_NAV_COLLAPSED_WIDTH_DP + 16) - dp(48) - sidebarWidth - dp(22);
+        int detailWidth = Math.max(dp(400), Math.min(dp(740), availableRight));
+
+        settingsDetailContainer = new LinearLayout(this);
+        settingsDetailContainer.setOrientation(LinearLayout.VERTICAL);
+        settingsDetailContainer.setClipChildren(false);
+        settingsDetailContainer.setClipToPadding(false);
+        split.addView(settingsDetailContainer, new LinearLayout.LayoutParams(detailWidth, -2));
+
+        LinearLayout.LayoutParams splitParams = new LinearLayout.LayoutParams(-1, -2);
+        splitParams.topMargin = dp(6);
+        content.addView(split, splitParams);
+
+        updateTvSettingsCategoryStates();
+        populateTvSettingsDetailPane();
+
+        View activeTab = settingsCategoryViews.get(settingsSection);
+        if (activeTab != null) {
+            rememberTvFocus(activeTab);
+        }
+    }
+
+    private LinearLayout buildTvSettingsCategoryTab(String id, String title, String subtitle, int iconRes) {
+        LinearLayout tab = new LinearLayout(this);
+        tab.setId(View.generateViewId());
+        tab.setOrientation(LinearLayout.HORIZONTAL);
+        tab.setGravity(Gravity.CENTER_VERTICAL);
+        tab.setPadding(dp(12), dp(10), dp(12), dp(10));
+        tab.setFocusable(true);
+        tab.setFocusableInTouchMode(true);
+        tab.setClickable(true);
+        tab.setClipChildren(false);
+        tab.setClipToPadding(false);
+
+        FrameLayout iconWrap = new FrameLayout(this);
+        iconWrap.setTag("cat-icon-wrap");
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconRes);
+        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        icon.setTag("cat-icon");
+        iconWrap.addView(icon, new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER));
+        tab.addView(iconWrap, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        addInlineSpace(tab, 12);
+
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        TextView titleView = text(title, 14, TEXT, true);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        titleView.setTag("cat-title");
+        TextView subView = text(subtitle, 11, MUTED, false);
+        subView.setSingleLine(true);
+        subView.setEllipsize(TextUtils.TruncateAt.END);
+        subView.setTag("cat-sub");
+        copy.addView(titleView);
+        copy.addView(subView);
+        tab.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+
+        tab.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus) {
+                allowFocusOverflow(v, null);
+                if (!isUpdatingSettingsPane && !id.equals(settingsSection)) {
+                    settingsSection = id;
+                    populateTvSettingsDetailPane();
+                }
+            }
+            updateTvSettingsCategoryStates();
+        });
+        tab.setOnClickListener(v -> {
+            boolean changed = !id.equals(settingsSection);
+            settingsSection = id;
+            updateTvSettingsCategoryStates();
+            if (changed) {
+                populateTvSettingsDetailPane();
+            }
+            if (settingsDetailContainer != null) {
+                View firstFocusable = findFirstFocusableChild(settingsDetailContainer);
+                if (firstFocusable != null) {
+                    firstFocusable.requestFocus();
+                }
+            }
+        });
+
+        settingsCategoryViews.put(id, tab);
+        tab.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        return tab;
+    }
+
+    private void updateTvSettingsCategoryStates() {
+        for (Map.Entry<String, View> entry : settingsCategoryViews.entrySet()) {
+            String id = entry.getKey();
+            View tab = entry.getValue();
+            if (!(tab instanceof ViewGroup)) continue;
+            boolean selected = id.equals(settingsSection);
+            boolean focused = tab.hasFocus();
+
+            int bg = focused ? ACCENT : (selected ? ACCENT_SOFT : Color.TRANSPARENT);
+            tab.setBackground(makeMaterialSurfaceDrawable(bg, 0, 16, 0));
+            tab.setElevation(focused ? dp(8) : 0);
+
+            View iconWrap = tab.findViewWithTag("cat-icon-wrap");
+            if (iconWrap != null) {
+                int wrapBg = focused
+                    ? Color.argb(40, 15, 16, 20)
+                    : (selected ? Color.argb(45, 252, 163, 17) : CARD);
+                iconWrap.setBackground(makeMaterialSurfaceDrawable(wrapBg, 0, 11, 0));
+            }
+            View iconView = tab.findViewWithTag("cat-icon");
+            if (iconView instanceof ImageView) {
+                ((ImageView) iconView).setColorFilter(focused ? DARK : (selected ? ACCENT : MUTED));
+            }
+            View titleView = tab.findViewWithTag("cat-title");
+            if (titleView instanceof TextView) {
+                ((TextView) titleView).setTextColor(focused ? DARK : (selected ? Color.WHITE : TEXT));
+            }
+            View subView = tab.findViewWithTag("cat-sub");
+            if (subView instanceof TextView) {
+                ((TextView) subView).setTextColor(focused ? Color.argb(190, 15, 16, 20) : MUTED);
+            }
+        }
+    }
+
+    private void populateTvSettingsDetailPane() {
+        if (settingsDetailContainer == null || isUpdatingSettingsPane) return;
+        isUpdatingSettingsPane = true;
+        try {
+            settingsDetailContainer.removeAllViews();
+
+            View activeCat = settingsCategoryViews.get(settingsSection);
+            int backLeftId = activeCat != null ? activeCat.getId() : View.NO_ID;
+
+            if ("player".equals(settingsSection)) {
+                addSettingsSectionIntro(settingsDetailContainer, "Плеер", "Поведение воспроизведения и история просмотров");
+                addPlayerSettingsRows(settingsDetailContainer, backLeftId);
+            } else if ("device".equals(settingsSection)) {
+                addSettingsSectionIntro(settingsDetailContainer, "Устройство и сеть", "Подключение к серверу, имя ТВ и кэш");
+                addDeviceSettingsRows(settingsDetailContainer, backLeftId);
+            } else if ("account".equals(settingsSection)) {
+                addSettingsSectionIntro(settingsDetailContainer, "Аккаунт", "Управление профилем и входом на устройстве");
+                addAccountSectionContent(settingsDetailContainer, backLeftId);
+            } else {
+                addSettingsSectionIntro(settingsDetailContainer, "Интерфейс", "Отображение каталога, сортировка и обновление");
+                addInterfaceSettingsRows(settingsDetailContainer, backLeftId);
+            }
+
+            if (activeCat != null) {
+                View firstFocusable = findFirstFocusableChild(settingsDetailContainer);
+                activeCat.setNextFocusRightId(firstFocusable != null ? firstFocusable.getId() : View.NO_ID);
+            }
+        } finally {
+            isUpdatingSettingsPane = false;
+        }
+    }
+
+    private void renderMobileSettingsLayout() {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setClipChildren(false);
+        column.setClipToPadding(false);
+
+        addAccountHeroCard(column, View.NO_ID);
+
+        addSettingsGroupHeading(column, "Интерфейс");
+        addInterfaceSettingsRows(column, View.NO_ID);
+
+        addSettingsGroupHeading(column, "Плеер");
+        addPlayerSettingsRows(column, View.NO_ID);
+
+        addSettingsGroupHeading(column, "Устройство и сеть");
+        addDeviceSettingsRows(column, View.NO_ID);
+
+        if (isTvLayout()) {
+            FrameLayout wrapper = new FrameLayout(this);
+            wrapper.setClipChildren(false);
+            wrapper.setClipToPadding(false);
+            wrapper.addView(column, new FrameLayout.LayoutParams(dp(640), -2, Gravity.CENTER_HORIZONTAL));
+            content.addView(wrapper);
+        } else {
+            content.addView(column);
+        }
+    }
+
+    private void addSettingsSectionIntro(LinearLayout container, String title, String description) {
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(dp(4), dp(2), dp(4), dp(14));
+        header.addView(text(title, 20, Color.WHITE, true));
+        addSpace(header, 3);
+        header.addView(text(description, 13, MUTED, false));
+        container.addView(header);
+    }
+
+    private void addSettingsGroupHeading(LinearLayout container, String label) {
+        TextView heading = text(label.toUpperCase(new Locale("ru")), 11, MUTED, true);
+        heading.setLetterSpacing(0.08f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(dp(6), dp(16), dp(6), dp(8));
+        container.addView(heading, lp);
+    }
+
+    private void addInterfaceSettingsRows(LinearLayout container, int leftFocusId) {
+        boolean isGrid = "grid".equals(viewMode);
+        View viewModeRow = buildSettingsRow(
+            isGrid ? R.drawable.ic_grid_tv : R.drawable.ic_list_tv,
+            ACCENT,
+            ACCENT_SOFT,
+            "Вид каталога",
+            isGrid ? "Крупные карточки плиткой" : "Компактный список с описанием",
+            buildSettingsValueAccessory(isGrid ? "Плитка" : "Список", true, true),
+            leftFocusId,
+            () -> {
+                viewMode = isGrid ? "list" : "grid";
+                getPreferences(MODE_PRIVATE).edit().putString("viewMode", viewMode).apply();
+                refreshSettingsView();
+            }
+        );
+        container.addView(viewModeRow);
+
+        View sortRow = buildSettingsRow(
+            sortAscending ? R.drawable.ic_sort_asc_tv : R.drawable.ic_sort_desc_tv,
+            TEXT,
+            CARD_ELEVATED,
+            "Сортировка по умолчанию",
+            "Порядок отображения папок и видео",
+            buildSettingsValueAccessory(sortButtonLabel(), false, true),
+            leftFocusId,
+            this::showSortDialog
+        );
+        container.addView(sortRow);
+
+        int foldersCount = repository.getEnabledFolders().size();
+        int videosCount = repository.getTotalEnabledVideoCount();
+        String countsText = "Папок: " + foldersCount + "  •  Видео: " + videosCount;
+        View refreshRow = buildSettingsRow(
+            R.drawable.ic_refresh_tv,
+            TEXT,
+            CARD_ELEVATED,
+            "Обновить медиатеку",
+            countsText,
+            buildSettingsChevronAccessory(),
+            leftFocusId,
+            () -> {
+                showCastBanner("Обновление медиатеки", "Загружаем актуальный список с сервера…", false);
+                refreshData();
+            }
+        );
+        container.addView(refreshRow);
+    }
+
+    private void addPlayerSettingsRows(LinearLayout container, int leftFocusId) {
+        View autoplayRow = buildSettingsRow(
+            R.drawable.ic_autoplay_tv,
+            playerAutoplay ? ACCENT : MUTED,
+            playerAutoplay ? ACCENT_SOFT : CARD_ELEVATED,
+            "Автовоспроизведение",
+            "Автоматически запускать следующее видео в очереди",
+            buildSettingsSwitch(playerAutoplay),
+            leftFocusId,
+            () -> {
+                playerAutoplay = !playerAutoplay;
+                getPreferences(MODE_PRIVATE).edit().putBoolean("playerAutoplay", playerAutoplay).apply();
+                refreshSettingsView();
+            }
+        );
+        container.addView(autoplayRow);
+
+        View resizeRow = buildSettingsRow(
+            R.drawable.ic_aspect_tv,
+            TEXT,
+            CARD_ELEVATED,
+            "Масштаб видео по умолчанию",
+            "Режим заполнения экрана при открытии плеера",
+            buildSettingsValueAccessory(resizeModeLabel(playerResizeMode), false, true),
+            leftFocusId,
+            this::showResizeModeDialog
+        );
+        container.addView(resizeRow);
+
+        int savedCount = getSavedProgressCount();
+        String historySub = savedCount > 0
+            ? "Сохранено позиций просмотра: " + savedCount
+            : "Сохранённых позиций пока нет";
+        View clearHistoryRow = buildSettingsRow(
+            R.drawable.ic_trash_tv,
+            savedCount > 0 ? Color.rgb(255, 174, 174) : MUTED,
+            savedCount > 0 ? Color.rgb(52, 29, 34) : CARD_ELEVATED,
+            "Очистить историю просмотров",
+            historySub,
+            savedCount > 0 ? buildSettingsChevronAccessory() : null,
+            leftFocusId,
+            savedCount > 0 ? this::confirmClearWatchHistory : null
+        );
+        container.addView(clearHistoryRow);
+    }
+
+    private void addDeviceSettingsRows(LinearLayout container, int leftFocusId) {
+        View deviceNameRow = buildSettingsRow(
+            R.drawable.ic_cast_tv,
+            ACCENT,
+            ACCENT_SOFT,
+            "Имя устройства в сети",
+            "Отображается при отправке видео на телевизор",
+            buildSettingsValueAccessory(vaultDeviceName, false, true),
+            leftFocusId,
+            this::showRenameDeviceDialog
+        );
+        container.addView(deviceNameRow);
+
+        String serverUrl = apiClient == null ? "" : apiClient.getServerBaseUrl();
+        String serverSubtitle = serverUrl.isEmpty()
+            ? (wsConnected ? "Соединение установлено" : "Попытка переподключения…")
+            : serverUrl;
+        View connectionRow = buildSettingsRow(
+            wsConnected ? R.drawable.ic_cast_connected_tv : R.drawable.ic_cast_tv,
+            wsConnected ? Color.rgb(34, 197, 94) : MUTED,
+            wsConnected ? Color.argb(38, 34, 197, 94) : CARD_ELEVATED,
+            "Сервер и подключение",
+            serverSubtitle,
+            buildConnectionStatusPill(),
+            leftFocusId,
+            this::showCastStatusDialog
+        );
+        container.addView(connectionRow);
+
+        View clearCacheRow = buildSettingsRow(
+            R.drawable.ic_refresh_tv,
+            TEXT,
+            CARD_ELEVATED,
+            "Очистить кэш постеров",
+            "Сбросить загруженные миниатюры из памяти",
+            buildSettingsChevronAccessory(),
+            leftFocusId,
+            () -> {
+                posterCache.evictAll();
+                if (apiClient != null) {
+                    apiClient.clearHttpCache();
+                }
+                showCastBanner("Кэш очищен", "Постеры загрузятся заново при просмотре", false);
+            }
+        );
+        container.addView(clearCacheRow);
+
+        String modeText = isTvLayout() ? "Android TV" : "Мобильная версия";
+        View aboutRow = buildSettingsRow(
+            R.drawable.ic_info_tv,
+            MUTED,
+            CARD_ELEVATED,
+            "О приложении",
+            "Video Vault  •  " + modeText,
+            buildSettingsValueAccessory("v" + appVersionLabel(), false, false),
+            leftFocusId,
+            null
+        );
+        container.addView(aboutRow);
+    }
+
+    private void addAccountSectionContent(LinearLayout container, int leftFocusId) {
+        addAccountHeroCard(container, leftFocusId);
+
+        if (accountLogin.isEmpty()) {
+            View qrLoginRow = buildSettingsRow(
+                R.drawable.ic_admin_tv,
+                ACCENT,
+                ACCENT_SOFT,
+                "Войти по QR-коду",
+                "Быстрый вход с камеры телефона",
+                buildSettingsChevronAccessory(),
+                leftFocusId,
+                () -> {
+                    loginReturnPage = "settings";
+                    loginUsePasswordForm = false;
+                    qrState = "idle";
+                    page = "login";
+                    render();
+                }
+            );
+            container.addView(qrLoginRow);
+
+            View pwdLoginRow = buildSettingsRow(
+                R.drawable.ic_tune_tv,
+                TEXT,
+                CARD_ELEVATED,
+                "Войти по логину и паролю",
+                "Ввести учётные данные вручную",
+                buildSettingsChevronAccessory(),
+                leftFocusId,
+                () -> {
+                    loginReturnPage = "settings";
+                    loginUsePasswordForm = true;
+                    page = "login";
+                    render();
+                }
+            );
+            container.addView(pwdLoginRow);
+        } else {
+            View switchAccountRow = buildSettingsRow(
+                R.drawable.ic_admin_tv,
+                TEXT,
+                CARD_ELEVATED,
+                "Сменить аккаунт",
+                "Войти под другой учётной записью",
+                buildSettingsChevronAccessory(),
+                leftFocusId,
+                () -> {
+                    loginReturnPage = "settings";
+                    openNavigationPage("login");
+                }
+            );
+            container.addView(switchAccountRow);
+
+            View logoutRow = buildSettingsRow(
+                R.drawable.ic_logout_tv,
+                Color.rgb(255, 174, 174),
+                Color.rgb(52, 29, 34),
+                "Выйти из аккаунта",
+                "Завершить текущую сессию на этом устройстве",
+                buildSettingsChevronAccessory(),
+                leftFocusId,
+                this::confirmLogout
+            );
+            container.addView(logoutRow);
+        }
+    }
+
+    private void addAccountHeroCard(LinearLayout container, int leftFocusId) {
+        LinearLayout hero = card();
+        hero.setPadding(dp(18), dp(18), dp(18), dp(18));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.addView(buildAvatarCircle(52), new LinearLayout.LayoutParams(dp(52), dp(52)));
+        addInlineSpace(topRow, 14);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout nameLine = new LinearLayout(this);
+        nameLine.setOrientation(LinearLayout.HORIZONTAL);
+        nameLine.setGravity(Gravity.CENTER_VERTICAL);
+        TextView nameView = text(accountLogin.isEmpty() ? "Гостевой режим" : accountLogin, 18, Color.WHITE, true);
+        nameView.setSingleLine(true);
+        nameView.setEllipsize(TextUtils.TruncateAt.END);
+        nameLine.addView(nameView);
+        addInlineSpace(nameLine, 8);
+
+        TextView roleBadge = text(
+            accountRoleLabel(),
+            11,
+            accountLogin.isEmpty() ? MUTED : ACCENT_LIGHT,
+            true
+        );
+        roleBadge.setPadding(dp(10), dp(3), dp(10), dp(3));
+        roleBadge.setBackground(makeMaterialSurfaceDrawable(
+            accountLogin.isEmpty() ? CARD_ELEVATED : ACCENT_SOFT,
+            0,
+            999,
+            0
+        ));
+        nameLine.addView(roleBadge);
+        info.addView(nameLine);
+
+        addSpace(info, 4);
+        TextView sub = text(
+            accountLogin.isEmpty()
+                ? "Войдите в аккаунт для полного доступа к библиотеке"
+                : "Сессия активна на устройстве «" + vaultDeviceName + "»",
+            12,
+            MUTED,
+            false
+        );
+        info.addView(sub);
+        topRow.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        hero.addView(topRow);
+
+        if (!isTvLandscape()) {
+            addSpace(hero, 14);
+            if (accountLogin.isEmpty()) {
+                TextView signInBtn = actionButton("Войти в аккаунт", ACCENT, DARK);
+                signInBtn.setOnClickListener(v -> {
+                    loginReturnPage = "settings";
+                    openNavigationPage("login");
+                });
+                hero.addView(signInBtn, new LinearLayout.LayoutParams(-1, dp(44)));
+            } else {
+                LinearLayout actions = new LinearLayout(this);
+                actions.setOrientation(LinearLayout.HORIZONTAL);
+                TextView switchBtn = actionButton("Сменить", CARD_ELEVATED, TEXT);
+                switchBtn.setOnClickListener(v -> {
+                    loginReturnPage = "settings";
+                    openNavigationPage("login");
+                });
+                actions.addView(switchBtn, new LinearLayout.LayoutParams(0, dp(42), 1));
+                addInlineSpace(actions, 10);
+                TextView logoutBtn = actionButton("Выйти", Color.rgb(52, 29, 34), Color.rgb(255, 174, 174));
+                logoutBtn.setOnClickListener(v -> confirmLogout());
+                actions.addView(logoutBtn, new LinearLayout.LayoutParams(0, dp(42), 1));
+                hero.addView(actions);
+            }
+        }
+
+        container.addView(withBottomMargin(hero, 12));
+    }
+
+    private FrameLayout buildAvatarCircle(int sizeDp) {
+        FrameLayout avatar = new FrameLayout(this);
+        boolean signedIn = !accountLogin.isEmpty();
+        avatar.setBackground(makeMaterialSurfaceDrawable(signedIn ? ACCENT_SOFT : CARD_ELEVATED, 0, 999, 0));
+        if (signedIn) {
+            String initial = accountLogin.substring(0, 1).toUpperCase(Locale.ROOT);
+            TextView letter = text(initial, sizeDp >= 50 ? 20 : 16, ACCENT, true);
+            letter.setGravity(Gravity.CENTER);
+            avatar.addView(letter, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        } else {
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(R.drawable.ic_admin_tv);
+            icon.setColorFilter(MUTED);
+            icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            int iconSz = dp(sizeDp >= 50 ? 24 : 20);
+            avatar.addView(icon, new FrameLayout.LayoutParams(iconSz, iconSz, Gravity.CENTER));
+        }
+        return avatar;
+    }
+
+    private View buildSettingsRow(
+        int iconRes,
+        int iconTint,
+        int iconBg,
+        String title,
+        String subtitle,
+        View rightAccessory,
+        int leftFocusId,
+        Runnable onClick
+    ) {
+        LinearLayout row = card();
+        row.setId(View.generateViewId());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(14), dp(16), dp(14));
+        row.setBackground(makeMaterialSurfaceDrawable(CARD, 0, 18, 0));
+
+        FrameLayout iconWrap = new FrameLayout(this);
+        iconWrap.setBackground(makeMaterialSurfaceDrawable(iconBg, 0, 12, 0));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconRes);
+        icon.setColorFilter(iconTint);
+        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        iconWrap.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        row.addView(iconWrap, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        addInlineSpace(row, 14);
+
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        TextView titleView = text(title, 15, TEXT, true);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(titleView);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subView = text(subtitle, 12, MUTED, false);
+            subView.setMaxLines(2);
+            subView.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
+            subLp.topMargin = dp(2);
+            copy.addView(subView, subLp);
+        }
+        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (rightAccessory != null) {
+            addInlineSpace(row, 12);
+            row.addView(rightAccessory);
+        }
+
+        if (onClick != null) {
+            applyCardSurfaceFocus(row, CARD, CARD_ELEVATED, 18);
+            if (leftFocusId != View.NO_ID) {
+                row.setNextFocusLeftId(leftFocusId);
+            }
+            row.setOnClickListener(v -> onClick.run());
+        } else {
+            row.setFocusable(false);
+            row.setClickable(false);
+        }
+
+        return withBottomMargin(row, 10);
+    }
+
+    private View buildSettingsValueAccessory(String value, boolean accent, boolean withChevron) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.HORIZONTAL);
+        wrap.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView pill = text(value, 12, accent ? ACCENT_LIGHT : TEXT, true);
+        pill.setMaxLines(1);
+        pill.setEllipsize(TextUtils.TruncateAt.END);
+        pill.setMaxWidth(dp(160));
+        pill.setPadding(dp(12), dp(6), dp(12), dp(6));
+        pill.setBackground(makeMaterialSurfaceDrawable(accent ? ACCENT_SOFT : CARD_ELEVATED, 0, 999, 0));
+        wrap.addView(pill);
+
+        if (withChevron) {
+            addInlineSpace(wrap, 8);
+            wrap.addView(buildSettingsChevronAccessory());
+        }
+        return wrap;
+    }
+
+    private View buildSettingsChevronAccessory() {
+        ImageView chevron = new ImageView(this);
+        chevron.setImageResource(R.drawable.ic_chevron_right_tv);
+        chevron.setColorFilter(MUTED);
+        chevron.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        chevron.setLayoutParams(new LinearLayout.LayoutParams(dp(18), dp(18)));
+        return chevron;
+    }
+
+    private View buildSettingsSwitch(boolean checked) {
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(makeMaterialSurfaceDrawable(checked ? ACCENT : SURFACE_SELECTED, 0, 999, 0));
+        View thumb = new View(this);
+        thumb.setBackground(makeMaterialSurfaceDrawable(checked ? DARK : Color.rgb(186, 193, 204), 0, 999, 0));
+        FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(
+            dp(20),
+            dp(20),
+            (checked ? Gravity.RIGHT : Gravity.LEFT) | Gravity.CENTER_VERTICAL
+        );
+        thumbLp.setMargins(dp(4), 0, dp(4), 0);
+        track.addView(thumb, thumbLp);
+        track.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(28)));
+        return track;
+    }
+
+    private View buildConnectionStatusPill() {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(11), dp(6), dp(12), dp(6));
+        int bg = wsConnected ? Color.argb(38, 34, 197, 94) : CARD_ELEVATED;
+        int dotColor = wsConnected ? Color.rgb(34, 197, 94) : Color.rgb(148, 155, 166);
+        int txtColor = wsConnected ? Color.rgb(134, 239, 172) : MUTED;
+        pill.setBackground(makeMaterialSurfaceDrawable(bg, 0, 999, 0));
+
+        View dot = new View(this);
+        dot.setBackground(makeMaterialSurfaceDrawable(dotColor, 0, 999, 0));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
+        dotLp.rightMargin = dp(7);
+        pill.addView(dot, dotLp);
+
+        pill.addView(text(wsConnected ? "В сети" : "Нет связи", 12, txtColor, true));
+        return pill;
+    }
+
+    private View findFirstFocusableChild(ViewGroup group) {
+        if (group == null) return null;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child.isFocusable() && child.getVisibility() == View.VISIBLE) {
+                return child;
+            }
+            if (child instanceof ViewGroup) {
+                View nested = findFirstFocusableChild((ViewGroup) child);
+                if (nested != null) return nested;
+            }
+        }
+        return null;
+    }
+
+    private void refreshSettingsView() {
+        if (!"settings".equals(page)) return;
+        if (isTvLandscape() && settingsDetailContainer != null) {
+            int focusedIndex = -1;
+            View focused = getCurrentFocus();
+            if (focused != null) {
+                for (int i = 0; i < settingsDetailContainer.getChildCount(); i++) {
+                    if (settingsDetailContainer.getChildAt(i) == focused) {
+                        focusedIndex = i;
+                        break;
+                    }
+                }
+            }
+            populateTvSettingsDetailPane();
+            if (focusedIndex >= 0 && focusedIndex < settingsDetailContainer.getChildCount()) {
+                View next = settingsDetailContainer.getChildAt(focusedIndex);
+                if (next.isFocusable()) {
+                    next.requestFocus();
+                }
+            }
+        } else {
+            render();
+        }
+    }
+
+    private String accountRoleLabel() {
+        if (accountLogin.isEmpty()) return "Гость";
+        return isAdmin ? "Администратор" : "Пользователь";
+    }
+
+    private String resizeModeLabel(int mode) {
+        if (mode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) return "Заполнить";
+        if (mode == AspectRatioFrameLayout.RESIZE_MODE_FILL) return "Растянуть";
+        return "Вместить";
+    }
+
+    private void showResizeModeDialog() {
+        String[] labels = {"Вместить (оригинал)", "Заполнить экран", "Растянуть на весь экран"};
+        int[] modes = {
+            AspectRatioFrameLayout.RESIZE_MODE_FIT,
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+            AspectRatioFrameLayout.RESIZE_MODE_FILL
+        };
+        int selected = 0;
+        for (int i = 0; i < modes.length; i++) {
+            if (modes[i] == playerResizeMode) {
+                selected = i;
+                break;
+            }
+        }
+        new MaterialAlertDialogBuilder(this)
+            .setTitle("Масштаб видео по умолчанию")
+            .setSingleChoiceItems(labels, selected, (dialog, which) -> {
+                playerResizeMode = modes[which];
+                getPreferences(MODE_PRIVATE).edit().putInt("playerResizeMode", playerResizeMode).apply();
+                dialog.dismiss();
+                refreshSettingsView();
+            })
+            .setNegativeButton("Отмена", null)
+            .show();
+    }
+
+    private android.content.SharedPreferences progressPrefs() {
+        if (videoProgressPrefs == null) {
+            videoProgressPrefs = getSharedPreferences("video_progress", MODE_PRIVATE);
+        }
+        return videoProgressPrefs;
+    }
+
+    private int getSavedProgressCount() {
+        Map<String, ?> all = progressPrefs().getAll();
+        int count = 0;
+        for (String key : all.keySet()) {
+            if (key != null && key.startsWith("pos_")) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private void confirmClearWatchHistory() {
+        new MaterialAlertDialogBuilder(this)
+            .setTitle("Очистить историю просмотров?")
+            .setMessage("Все сохранённые позиции воспроизведения на этом устройстве будут удалены.")
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Очистить", (dialog, which) -> {
+                progressPrefs().edit().clear().apply();
+                showCastBanner("История очищена", "Видео будут начинаться сначала", false);
+                refreshSettingsView();
+            })
+            .show();
+    }
+
+    private void confirmLogout() {
+        new MaterialAlertDialogBuilder(this)
+            .setTitle("Выйти из аккаунта?")
+            .setMessage("Текущая сессия «" + accountLogin + "» на этом устройстве будет завершена.")
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Выйти", (dialog, which) -> logout())
+            .show();
+    }
+
+    private String appVersionLabel() {
+        try {
+            String ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (ver != null && !ver.trim().isEmpty()) {
+                return ver.trim();
+            }
+        } catch (Exception ignored) {
+            // Fallback below.
+        }
+        return "1.0";
     }
 
     private void logout() {
@@ -2711,77 +4312,6 @@ public class MainActivity extends AppCompatActivity {
                 });
             }
         }).start();
-    }
-
-    private View adminFolderCard(SharedFolder folder) {
-        LinearLayout card = card();
-        card.setPadding(dp(18), dp(16), dp(18), dp(16));
-        card.addView(text(folder.name, isTvLandscape() ? 15 : 17, Color.WHITE, true));
-        card.addView(text(folder.path, isTvLandscape() ? 11 : 12, MUTED, false));
-        card.addView(text(folder.filesCount + " файлов • " + folder.lastScanAt, 12, MUTED, false));
-        addSpace(card, 12);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setClipChildren(false);
-        row.setClipToPadding(false);
-        row.addView(pill(folder.enabled ? "ON" : "OFF", false));
-        TextView delete = actionButton("Удалить путь", Color.rgb(52, 30, 35), Color.rgb(255, 185, 185));
-        delete.setOnClickListener(v -> confirmDelete(folder));
-        row.addView(delete, new LinearLayout.LayoutParams(0, dp(44), 1));
-        card.addView(row);
-        addSpace(card, 8);
-        TextView manage = actionButton("Настроить папку", CARD_ELEVATED, TEXT);
-        manage.setOnClickListener(v -> new MaterialAlertDialogBuilder(this).setTitle(folder.name)
-            .setItems(new String[]{"Переименовать", folder.enabled ? "Скрыть папку" : "Показать папку", "Пересканировать"},
-                (dialog, choice) -> {
-                    if (choice == 0) {
-                        EditText name = input("Название папки", folder.name);
-                        new MaterialAlertDialogBuilder(this).setTitle("Название папки").setView(name)
-                            .setNegativeButton("Отмена", null)
-                            .setPositiveButton("Сохранить", (edit, button) ->
-                                updateFolder(folder, name.getText().toString().trim(), false))
-                            .show();
-                    } else {
-                        updateFolder(folder, null, choice == 2);
-                    }
-                }).show());
-        card.addView(manage, new LinearLayout.LayoutParams(-1, dp(44)));
-        return withBottomMargin(card, 12);
-    }
-
-    private void updateFolder(SharedFolder folder, String name, boolean rescan) {
-        if (name != null && name.isEmpty()) {
-            toastDialog("Название папки", "Введите название.");
-            return;
-        }
-        new Thread(() -> {
-            try {
-                String route = "/folders/" + Uri.encode(folder.id);
-                if (rescan) apiClient.get(route + "/rescan");
-                else {
-                    JSONObject patch = new JSONObject();
-                    if (name == null) patch.put("enabled", !folder.enabled);
-                    else patch.put("name", name);
-                    apiClient.sendJson("PATCH", route, patch);
-                }
-                runOnUiThread(() -> {
-                    refreshData();
-                    if (rescan) android.widget.Toast.makeText(this, "Сканирование запущено", android.widget.Toast.LENGTH_SHORT).show();
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> toastDialog("Ошибка папки", safeText(error.getMessage())));
-            }
-        }).start();
-    }
-
-    private void confirmDelete(SharedFolder folder) {
-        new MaterialAlertDialogBuilder(this)
-            .setTitle("Удалить путь?")
-            .setMessage(folder.path + "\n\nФайлы на диске не удалятся.")
-            .setNegativeButton("Отмена", null)
-            .setPositiveButton("Удалить", (dialog, which) -> deleteFolder(folder))
-            .show();
     }
 
     private void loginWithApi(String login, String password) {
@@ -2825,60 +4355,6 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
-    private void addFolder(String path) {
-        isLoading = true;
-        render();
-        new Thread(() -> {
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("path", path);
-                apiClient.postJson("/folders/", payload);
-                runOnUiThread(() -> {
-                    isLoading = false;
-                    refreshData();
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    isLoading = false;
-                    toastDialog("Ошибка", error.getMessage() == null ? "Не удалось добавить папку." : error.getMessage());
-                    render();
-                });
-            }
-        }).start();
-    }
-
-    private void deleteFolder(SharedFolder folder) {
-        isLoading = true;
-        render();
-        new Thread(() -> {
-            try {
-                apiClient.delete("/folders/" + Uri.encode(folder.id));
-                runOnUiThread(() -> {
-                    afterFolderDeleted(folder);
-                    isLoading = false;
-                    refreshData();
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    isLoading = false;
-                    toastDialog("Ошибка", error.getMessage() == null ? "Не удалось удалить папку." : error.getMessage());
-                    render();
-                });
-            }
-        }).start();
-    }
-
-    private void afterFolderDeleted(SharedFolder folder) {
-        if (selectedFolderId.equals(folder.id)) {
-            selectedFolderId = "all";
-        }
-        SharedFolder current = repository.getDirectory(currentDirectoryId);
-        if (current == null) {
-            currentDirectoryId = null;
-        }
-        invalidateDirectoryEntries();
-    }
-
     private void renderPlayerPage() {
         root.setBackgroundColor(Color.BLACK);
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -2894,6 +4370,11 @@ public class MainActivity extends AppCompatActivity {
         quickSeekAccumulatedMs = 0L;
         quickSeekDirection = 0;
         scrubAccumulatedMs = 0L;
+        lastHudPosSec = -1L;
+        lastHudDurSec = -1L;
+        lastHudClockMin = -1L;
+        lastHudFinishMin = -1L;
+        lastHudSleepRemMin = -99L;
 
         playerView = new PlayerView(this);
         playerView.setKeepContentOnPlayerReset(true);
@@ -3564,7 +5045,7 @@ public class MainActivity extends AppCompatActivity {
             .setDuration(hasFocus ? 120L : 90L)
             .start();
         control.setElevation(hasFocus ? dp(14) : dp(2));
-        control.setBackground(makeMaterialSurfaceDrawable(bg, 0, 999, 0));
+        updateSurfaceDrawable(control, bg, 0, 999, 0);
 
         if (control instanceof TextView) {
             ((TextView) control).setTextColor(fg);
@@ -3756,7 +5237,15 @@ public class MainActivity extends AppCompatActivity {
         tvPlayerHud.animate().cancel();
         if (visible) {
             fadeOutOverlay(tvMiniProgressContainer);
+            lastHudPosSec = -1L;
+            lastHudDurSec = -1L;
+            lastHudClockMin = -1L;
+            lastHudFinishMin = -1L;
             updateTvPlayerProgressUi();
+            if (playerView != null) {
+                playerView.removeCallbacks(playerTickRunnable);
+                playerView.postDelayed(playerTickRunnable, 350L);
+            }
             updateTvControlStates();
             tvPlayerHud.setVisibility(View.VISIBLE);
             tvPlayerHud.setAlpha(tvPlayerHud.getAlpha() < 0.99f ? 0f : 1f);
@@ -4198,47 +5687,78 @@ public class MainActivity extends AppCompatActivity {
         long dur = Math.max(0L, player.getDuration());
         long buf = Math.max(0L, player.getBufferedPosition());
 
-        if (tvSeekBar != null) {
-            tvSeekBar.setDuration(dur);
-            tvSeekBar.setBufferedPosition(buf);
-            tvSeekBar.setPosition(pos);
-        }
-        if (tvCurrentTimeView != null) {
-            tvCurrentTimeView.setText(TvSeekBar.formatTime(pos));
-        }
-        if (tvTotalTimeView != null) {
-            if (dur > 0L) {
-                long remaining = Math.max(0L, dur - pos);
-                tvTotalTimeView.setText("−" + TvSeekBar.formatTime(remaining) + "  ·  " + TvSeekBar.formatTime(dur));
-            } else {
-                tvTotalTimeView.setText("0:00");
+        if (tvHudVisible) {
+            if (tvSeekBar != null) {
+                tvSeekBar.setDuration(dur);
+                tvSeekBar.setBufferedPosition(buf);
+                tvSeekBar.setPosition(pos);
             }
-        }
-        if (tvClockView != null) {
-            SimpleDateFormat clockFmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
-            long nowWall = System.currentTimeMillis();
-            tvClockView.setText(clockFmt.format(new Date(nowWall)));
-            if (tvFinishTimeView != null) {
-                if (dur > pos) {
-                    long realRemMs = Math.round((dur - pos) / Math.max(0.25f, playerSpeed));
-                    tvFinishTimeView.setText("до " + clockFmt.format(new Date(nowWall + realRemMs)));
-                    tvFinishTimeView.setVisibility(View.VISIBLE);
-                } else {
-                    tvFinishTimeView.setVisibility(View.GONE);
+            long posSec = pos / 1000L;
+            long durSec = dur / 1000L;
+            boolean posChanged = posSec != lastHudPosSec;
+            boolean durChanged = durSec != lastHudDurSec;
+            if (posChanged) {
+                lastHudPosSec = posSec;
+                if (tvCurrentTimeView != null) {
+                    tvCurrentTimeView.setText(TvSeekBar.formatTime(pos));
+                }
+            }
+            if (posChanged || durChanged) {
+                lastHudDurSec = durSec;
+                if (tvTotalTimeView != null) {
+                    if (dur > 0L) {
+                        long remaining = Math.max(0L, dur - pos);
+                        tvTotalTimeView.setText("−" + TvSeekBar.formatTime(remaining) + "  ·  " + TvSeekBar.formatTime(dur));
+                    } else {
+                        tvTotalTimeView.setText("0:00");
+                    }
+                }
+            }
+            if (tvClockView != null) {
+                long nowWall = System.currentTimeMillis();
+                long nowMin = nowWall / 60_000L;
+                if (nowMin != lastHudClockMin) {
+                    lastHudClockMin = nowMin;
+                    tvClockDate.setTime(nowWall);
+                    tvClockView.setText(tvClockFormat.format(tvClockDate));
+                }
+                if (tvFinishTimeView != null) {
+                    if (dur > pos) {
+                        long realRemMs = Math.round((dur - pos) / Math.max(0.25f, playerSpeed));
+                        long finishWall = nowWall + realRemMs;
+                        long finishMin = finishWall / 60_000L;
+                        if (finishMin != lastHudFinishMin) {
+                            lastHudFinishMin = finishMin;
+                            tvClockDate.setTime(finishWall);
+                            tvFinishTimeView.setText("до " + tvClockFormat.format(tvClockDate));
+                        }
+                        if (tvFinishTimeView.getVisibility() != View.VISIBLE) {
+                            tvFinishTimeView.setVisibility(View.VISIBLE);
+                        }
+                    } else if (tvFinishTimeView.getVisibility() != View.GONE) {
+                        lastHudFinishMin = -1L;
+                        tvFinishTimeView.setVisibility(View.GONE);
+                    }
                 }
             }
         }
 
         // Check active Sleep Timer
         if (sleepTimerEndAtMs > 0L) {
-            if (SystemClock.elapsedRealtime() >= sleepTimerEndAtMs) {
+            long nowElapsed = SystemClock.elapsedRealtime();
+            if (nowElapsed >= sleepTimerEndAtMs) {
                 sleepTimerEndAtMs = 0L;
+                lastHudSleepRemMin = -99L;
                 player.pause();
                 updateTvControlStates();
                 setTvHudVisible(true, tvPlayPauseButton);
                 showCenterAction(R.drawable.ic_pause_tv, "Таймер сна: остановлено");
-            } else {
-                rebuildTvStatusBadges();
+            } else if (tvHudVisible) {
+                long remMin = Math.max(1L, (sleepTimerEndAtMs - nowElapsed + 59_999L) / 60_000L);
+                if (remMin != lastHudSleepRemMin) {
+                    lastHudSleepRemMin = remMin;
+                    rebuildTvStatusBadges();
+                }
             }
         }
 
@@ -4611,7 +6131,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         lastProgressSaveAtMs = now;
-        android.content.SharedPreferences prefs = getSharedPreferences("video_progress", MODE_PRIVATE);
+        android.content.SharedPreferences prefs = progressPrefs();
         if (position >= duration * 95L / 100L) {
             prefs.edit().remove("pos_" + selectedVideo.id).remove("dur_" + selectedVideo.id).apply();
         } else if (position >= 8_000L) {
@@ -4624,12 +6144,12 @@ public class MainActivity extends AppCompatActivity {
 
     private long getSavedVideoPosition(String videoId) {
         if (videoId == null || videoId.isEmpty()) return 0L;
-        return Math.max(0L, getSharedPreferences("video_progress", MODE_PRIVATE).getLong("pos_" + videoId, 0L));
+        return Math.max(0L, progressPrefs().getLong("pos_" + videoId, 0L));
     }
 
     private float getSavedVideoProgressFraction(String videoId) {
         if (videoId == null || videoId.isEmpty()) return 0f;
-        android.content.SharedPreferences prefs = getSharedPreferences("video_progress", MODE_PRIVATE);
+        android.content.SharedPreferences prefs = progressPrefs();
         long pos = prefs.getLong("pos_" + videoId, 0L);
         long dur = prefs.getLong("dur_" + videoId, 0L);
         if (pos <= 0L || dur <= 0L) return 0f;
@@ -4638,7 +6158,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void clearVideoProgress(String videoId) {
         if (videoId == null || videoId.isEmpty()) return;
-        getSharedPreferences("video_progress", MODE_PRIVATE).edit()
+        progressPrefs().edit()
             .remove("pos_" + videoId)
             .remove("dur_" + videoId)
             .apply();
@@ -4803,12 +6323,13 @@ public class MainActivity extends AppCompatActivity {
             .setDuration(hasFocus ? 130L : 90L)
             .start();
         control.setElevation(hasFocus ? dp(18) : dp(2));
-        control.setBackground(makeMaterialSurfaceDrawable(
+        updateSurfaceDrawable(
+            control,
             hasFocus ? ACCENT : Color.argb(215, 23, 25, 32),
             0,
             999,
             0
-        ));
+        );
         if (control instanceof ImageView) {
             ((ImageView) control).setColorFilter(hasFocus ? DARK : Color.WHITE);
         } else if (control instanceof TextView) {
@@ -4820,8 +6341,12 @@ public class MainActivity extends AppCompatActivity {
         android.view.ViewParent parent = control.getParent();
         while (parent instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) parent;
-            group.setClipChildren(false);
-            group.setClipToPadding(false);
+            if (group.getClipChildren()) {
+                group.setClipChildren(false);
+            }
+            if (group.getClipToPadding()) {
+                group.setClipToPadding(false);
+            }
             if (group == stopAt) {
                 break;
             }
@@ -4838,46 +6363,71 @@ public class MainActivity extends AppCompatActivity {
         nav.setGravity(Gravity.CENTER);
         nav.setClipChildren(false);
         nav.setClipToPadding(false);
-        nav.setPadding(dp(isTvLayout() ? 36 : 14), dp(10), dp(isTvLayout() ? 36 : 14), dp(isTvLayout() ? 16 : 12));
+        nav.setPadding(dp(isTvLayout() ? 36 : 14), dp(8), dp(isTvLayout() ? 36 : 14), dp(isTvLayout() ? 14 : 10));
         nav.setBackground(makeMaterialSurfaceDrawable(SURFACE, 0, 0, 0));
-        nav.addView(navButton("Видео", "videos"), new LinearLayout.LayoutParams(0, dp(46), 1));
+        nav.setElevation(dp(12));
+        nav.addView(navTabButton("Видео", "videos", R.drawable.ic_video_tv), new LinearLayout.LayoutParams(0, dp(52), 1));
         addInlineSpace(nav, 8);
-        nav.addView(navButton("Файлы", "files"), new LinearLayout.LayoutParams(0, dp(46), 1));
+        nav.addView(navTabButton("Файлы", "files", R.drawable.ic_folder_tv), new LinearLayout.LayoutParams(0, dp(52), 1));
         addInlineSpace(nav, 8);
-        nav.addView(navButton(accountNavLabel(), accountNavPage()), new LinearLayout.LayoutParams(0, dp(46), 1));
-        if (isAdmin) {
-            addInlineSpace(nav, 8);
-            nav.addView(navButton("Настройки", "settings"), new LinearLayout.LayoutParams(0, dp(46), 1));
-        }
+        nav.addView(navTabButton("Настройки", "settings", R.drawable.ic_settings_tv), new LinearLayout.LayoutParams(0, dp(52), 1));
         root.addView(nav);
     }
 
-    private TextView navButton(String label, String targetPage) {
+    private LinearLayout navTabButton(String label, String targetPage, int iconResource) {
         boolean selected = targetPage.equals(page);
-        TextView button = text(label, isTvLandscape() ? 13 : (isTvLayout() ? 15 : 13), selected ? ACCENT : MUTED, true);
-        button.setGravity(Gravity.CENTER);
-        int normalColor = selected ? ACCENT_SOFT : CARD;
-        button.setBackground(makeMaterialSurfaceDrawable(normalColor, 0, 999, 0));
-        applyFocus(button, normalColor, ACCENT, 999, 0);
+        LinearLayout tab = new LinearLayout(this);
+        tab.setOrientation(LinearLayout.VERTICAL);
+        tab.setGravity(Gravity.CENTER);
+        tab.setFocusable(true);
+        tab.setFocusableInTouchMode(isTvLayout());
+        tab.setClickable(true);
+        tab.setSelected(selected);
+        tab.setContentDescription(label);
+        tab.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconResource);
+        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        tab.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        addSpace(tab, 2);
+
+        TextView title = text(label, 11, selected ? ACCENT : MUTED, true);
+        title.setMaxLines(1);
+        title.setGravity(Gravity.CENTER);
+        tab.addView(title);
+
+        updateBottomNavTab(tab, icon, title, selected, false);
+        tab.setOnFocusChangeListener((v, hasFocus) -> updateBottomNavTab((LinearLayout) v, icon, title, selected, hasFocus));
         if (selected) {
-            rememberTvFallbackFocus(button);
+            rememberTvFallbackFocus(tab);
         }
-        button.setOnClickListener(v -> openNavigationPage(targetPage));
-        return button;
+        tab.setOnClickListener(v -> openNavigationPage(targetPage));
+        return tab;
     }
 
-    private String accountNavLabel() {
-        if (isAdmin) return "Админка";
-        return accountLogin.isEmpty() ? "Войти" : "Аккаунт";
-    }
-
-    private String accountNavPage() {
-        if (isAdmin) return "admin";
-        return accountLogin.isEmpty() ? "login" : "account";
+    private void updateBottomNavTab(
+        LinearLayout tab,
+        ImageView icon,
+        TextView title,
+        boolean selected,
+        boolean hasFocus
+    ) {
+        int bg = hasFocus ? ACCENT : (selected ? ACCENT_SOFT : Color.TRANSPARENT);
+        updateSurfaceDrawable(tab, bg, 0, 16, 0);
+        icon.setColorFilter(hasFocus ? DARK : (selected ? ACCENT : MUTED));
+        title.setTextColor(hasFocus ? DARK : (selected ? ACCENT_LIGHT : MUTED));
+        tab.setElevation(hasFocus ? dp(8) : 0);
+        if (hasFocus) {
+            allowFocusOverflow(tab, null);
+        }
     }
 
     private void openNavigationPage(String targetPage) {
         if ("login".equals(targetPage) && !"login".equals(page)) loginReturnPage = page;
+        if ("settings".equals(targetPage) && ("videos".equals(page) || "files".equals(page))) {
+            settingsReturnPage = page;
+        }
         page = targetPage;
         selectedVideo = null;
         render();
@@ -5006,12 +6556,13 @@ public class MainActivity extends AppCompatActivity {
                 .setDuration(hasFocus ? 130L : 95L)
                 .start();
             v.setElevation(hasFocus ? dp(14) : dp(2));
-            v.setBackground(makeMaterialSurfaceDrawable(
+            updateSurfaceDrawable(
+                v,
                 hasFocus ? focusedColor : normalColor,
                 hasFocus ? ACCENT : 0,
                 radiusDp,
                 hasFocus ? 2 : 0
-            ));
+            );
         });
     }
 
@@ -5114,11 +6665,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isTvLayout() {
+        if (cachedIsTelevision == null) {
+            android.content.pm.PackageManager pm = getPackageManager();
+            cachedIsTelevision = pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+                || pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEVISION);
+        }
+        if (cachedIsTelevision) {
+            return true;
+        }
         float widthDp = screenWidthDp();
         int smallestWidth = getResources().getConfiguration().smallestScreenWidthDp;
-        boolean isTelevision = getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-            || getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEVISION);
-        return isTelevision || widthDp >= 900 || smallestWidth >= 600;
+        return widthDp >= 900 || smallestWidth >= 600;
     }
 
     private boolean isTvLandscape() {
@@ -5127,7 +6684,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private float screenWidthDp() {
-        float density = getResources().getDisplayMetrics().density;
+        float density = cachedDensity > 0f ? cachedDensity : getResources().getDisplayMetrics().density;
         return getResources().getDisplayMetrics().widthPixels / density;
     }
 
@@ -5210,12 +6767,13 @@ public class MainActivity extends AppCompatActivity {
                 .start();
             v.setElevation(hasFocus ? dp(isTvLandscape() ? 10 : 12) : 0);
             int activeBackground = textControl ? focusedColor : CARD_ELEVATED;
-            v.setBackground(makeMaterialSurfaceDrawable(
+            updateSurfaceDrawable(
+                v,
                 hasFocus ? activeBackground : normalColor,
                 0,
                 radiusDp,
                 0
-            ));
+            );
             if (textControl) {
                 ((TextView) v).setTextColor(hasFocus ? DARK : normalTextColor);
             }
@@ -5223,29 +6781,36 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private Drawable makeMaterialSurfaceDrawable(int fillColor, int strokeColor, int radiusDp, int strokeDp) {
-        if (strokeColor != 0 && strokeDp > 0) {
-            GradientDrawable stroked = new GradientDrawable();
-            stroked.setShape(GradientDrawable.RECTANGLE);
-            stroked.setColor(fillColor);
-            stroked.setCornerRadius(dp(radiusDp));
-            stroked.setStroke(dp(strokeDp), strokeColor);
-            return stroked;
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setColor(fillColor);
+        if (radiusDp > 0) {
+            drawable.setCornerRadius(dp(radiusDp));
         }
-        final float requestedPx = dp(radiusDp);
-        com.google.android.material.shape.CornerSize clampedCorner =
-            bounds -> Math.min(requestedPx, Math.min(bounds.width(), bounds.height()) / 2f);
-        com.google.android.material.shape.ShapeAppearanceModel shape =
-            new com.google.android.material.shape.ShapeAppearanceModel.Builder()
-                .setAllCornerSizes(clampedCorner)
-                .build();
-        com.google.android.material.shape.MaterialShapeDrawable drawable =
-            new com.google.android.material.shape.MaterialShapeDrawable(shape);
-        drawable.setFillColor(android.content.res.ColorStateList.valueOf(fillColor));
+        if (strokeColor != 0 && strokeDp > 0) {
+            drawable.setStroke(dp(strokeDp), strokeColor);
+        }
         return drawable;
     }
 
+    private void updateSurfaceDrawable(View view, int fillColor, int strokeColor, int radiusDp, int strokeDp) {
+        if (view == null) {
+            return;
+        }
+        Drawable bg = view.getBackground();
+        if (bg instanceof GradientDrawable) {
+            GradientDrawable gd = (GradientDrawable) bg;
+            gd.setColor(fillColor);
+            gd.setCornerRadius(radiusDp > 0 ? dp(radiusDp) : 0f);
+            gd.setStroke(strokeColor != 0 && strokeDp > 0 ? dp(strokeDp) : 0, strokeColor);
+            return;
+        }
+        view.setBackground(makeMaterialSurfaceDrawable(fillColor, strokeColor, radiusDp, strokeDp));
+    }
+
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        float density = cachedDensity > 0f ? cachedDensity : getResources().getDisplayMetrics().density;
+        return Math.round(value * density);
     }
 
     private static final class SixteenNineFrameLayout extends FrameLayout {
@@ -5357,6 +6922,11 @@ public class MainActivity extends AppCompatActivity {
         quickSeekAccumulatedMs = 0L;
         quickSeekDirection = 0;
         scrubAccumulatedMs = 0L;
+        lastHudPosSec = -1L;
+        lastHudDurSec = -1L;
+        lastHudClockMin = -1L;
+        lastHudFinishMin = -1L;
+        lastHudSleepRemMin = -99L;
     }
 
     private void initDeviceIdentity() {
@@ -6144,8 +7714,8 @@ public class MainActivity extends AppCompatActivity {
                 ? (activeCast ? ACCENT : Color.rgb(34, 197, 94))
                 : Color.rgb(120, 128, 142));
 
-        headerCastPill.setBackground(makeMaterialSurfaceDrawable(bg, 0, 999, 0));
-        headerCastDot.setBackground(makeMaterialSurfaceDrawable(dotColor, 0, 999, 0));
+        updateSurfaceDrawable(headerCastPill, bg, 0, 999, 0);
+        updateSurfaceDrawable(headerCastDot, dotColor, 0, 999, 0);
         headerCastIcon.setImageResource(activeCast ? R.drawable.ic_cast_connected_tv : R.drawable.ic_cast_tv);
         headerCastIcon.setColorFilter(hasFocus ? DARK : (activeCast ? ACCENT : MUTED));
         headerCastLabel.setText(textLabel);
@@ -6224,6 +7794,9 @@ public class MainActivity extends AppCompatActivity {
                     wsClient.reconnect(vaultDeviceName);
                 }
                 updateHeaderCastPill();
+                if ("settings".equals(page)) {
+                    refreshSettingsView();
+                }
                 showCastBanner("Имя устройства обновлено", vaultDeviceName, false);
             })
             .show();

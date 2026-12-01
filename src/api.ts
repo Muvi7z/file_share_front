@@ -426,6 +426,13 @@ export async function logoutAccount(): Promise<void> {
   }
 }
 
+export async function approveTvQrAuth(code: number): Promise<{ status: string }> {
+  return request<{ status: string }>("/auth/qr/approve", {
+    method: "POST",
+    body: JSON.stringify({ code })
+  });
+}
+
 export async function addFolder(path: string): Promise<{ folder: Folder }> {
   const payload = await request<{ folder: Folder & { videosCount?: number } }>("/folders/", {
     method: "POST",

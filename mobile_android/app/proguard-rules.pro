@@ -1,0 +1,4 @@
+-keep class com.localvideovault.mobile.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn androidx.media3.**

@@ -16,6 +16,9 @@ public class VideoFile {
     public final String streamUrl;
     public final String path;
     public final String extension;
+    public final String searchText;
+    public final String fileSearchText;
+    private final boolean hlsStream;
 
     public VideoFile(
         String id,
@@ -48,11 +51,33 @@ public class VideoFile {
         this.posterUrl = posterUrl;
         this.streamUrl = streamUrl;
         this.path = path;
-        this.extension = extension.trim().replaceFirst("^\\.", "");
+        String cleanExt = extension == null ? "" : extension.trim();
+        if (cleanExt.startsWith(".")) {
+            cleanExt = cleanExt.substring(1);
+        }
+        this.extension = cleanExt;
+        this.hlsStream = !this.extension.isEmpty()
+            ? "mkv".equalsIgnoreCase(this.extension)
+            : (path != null && path.toLowerCase(java.util.Locale.ROOT).endsWith(".mkv"));
+        String baseSearch = ((title == null ? "" : title) + " "
+            + (folderName == null ? "" : folderName) + " "
+            + (codec == null ? "" : codec) + " "
+            + (resolution == null ? "" : resolution)).toLowerCase(java.util.Locale.ROOT);
+        this.searchText = baseSearch;
+        this.fileSearchText = path == null || path.isEmpty()
+            ? baseSearch
+            : (baseSearch + " " + path.toLowerCase(java.util.Locale.ROOT));
     }
 
     public boolean usesHls() {
-        if (!extension.isEmpty()) return "mkv".equalsIgnoreCase(extension);
-        return path.toLowerCase(java.util.Locale.ROOT).endsWith(".mkv");
+        return hlsStream;
+    }
+
+    public boolean matchesQuery(String normalizedQuery) {
+        return normalizedQuery == null || normalizedQuery.isEmpty() || searchText.contains(normalizedQuery);
+    }
+
+    public boolean matchesFileQuery(String normalizedQuery) {
+        return normalizedQuery == null || normalizedQuery.isEmpty() || fileSearchText.contains(normalizedQuery);
     }
 }

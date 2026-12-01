@@ -23,6 +23,7 @@ import { Badge } from "./components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "./components/ui/dropdown-menu";
 import { ImageLightbox } from "./ImageLightbox";
+import { TvQrAuthModal, TvQrLoginBanner, extractTvAuthCode } from "./TvQrAuth";
 import { PlayerAmbient } from "./PlayerAmbient";
 import { PlayerPlaylist } from "./PlayerPlaylist";
 import { createHoldToSpeed } from "./lib/hold-to-speed";
@@ -70,6 +71,7 @@ import {
   Pencil,
   Play,
   Presentation,
+  QrCode,
   SkipBack,
   SkipForward,
   RefreshCw,
@@ -384,6 +386,10 @@ function readRouteState(): RouteState {
 
 function App() {
   const [initialRouteState] = useState(readRouteState);
+  const [pendingTvAuthCode, setPendingTvAuthCode] = useState<number | null>(() =>
+    extractTvAuthCode(new URLSearchParams(window.location.search).get("tvAuth"))
+  );
+  const [tvQrModalOpen, setTvQrModalOpen] = useState<boolean>(false);
   const contentRef = useRef<HTMLElement | null>(null);
   const playerReturnPageRef = useRef<Page>(initialRouteState.playerFromVideos ? "videos" : "files");
   const returnScrollTopRef = useRef(0);
@@ -540,8 +546,21 @@ function App() {
     refreshData();
   }, [refreshData, session]);
 
+  useEffect(() => {
+    if (pendingTvAuthCode === null) return;
+    if (session) {
+      setTvQrModalOpen(true);
+    } else if (page !== "login") {
+      setPage("login");
+    }
+  }, [pendingTvAuthCode, session, page]);
+
   const routeSearch = useMemo(() => {
     const params = new URLSearchParams();
+
+    if (pendingTvAuthCode !== null) {
+      params.set("tvAuth", String(pendingTvAuthCode));
+    }
 
     if (page !== "videos") {
       params.set("page", page);
@@ -582,7 +601,7 @@ function App() {
     }
 
     return params.toString();
-  }, [activeVideoId, currentFolderId, fileTypeFilter, loginFromFiles, page, query, selectedFolder, selectedVideo, sortDirection, sortField, viewMode]);
+  }, [activeVideoId, currentFolderId, fileTypeFilter, loginFromFiles, page, pendingTvAuthCode, query, selectedFolder, selectedVideo, sortDirection, sortField, viewMode]);
 
   useEffect(() => {
     const nextUrl = `${window.location.pathname}${routeSearch ? `?${routeSearch}` : ""}${window.location.hash}`;
@@ -900,6 +919,11 @@ function App() {
     };
     localStorage.setItem(sessionStorageKey, JSON.stringify(cleanSession));
     setSession(cleanSession);
+    if (pendingTvAuthCode !== null) {
+      openPage("videos");
+      setTvQrModalOpen(true);
+      return;
+    }
     openPage(loginFromFiles ? "files" : "settings");
   };
 
@@ -1119,7 +1143,11 @@ function App() {
     void getFolderEntries(currentFolderId).then(setFileEntries).catch(() => {});
   }, [currentFolderId, refreshData]);
 
+  const remoteOpenSeqRef = useRef(0);
+
   const handleRemoteOpen = useCallback((cmd: CmdOpenOnTV) => {
+    const requestSeq = ++remoteOpenSeqRef.current;
+
     if (cmd.mode === "stop") {
       setPlayerQueue([]);
       if (page === "player") {
@@ -1149,6 +1177,7 @@ function App() {
         }
       })
     ).then((resolved) => {
+      if (remoteOpenSeqRef.current !== requestSeq) return;
       const resolvedVideos = resolved.filter((item): item is VideoFile => item !== null);
       if (resolvedVideos.length === 0) return;
 
@@ -1361,7 +1390,15 @@ function App() {
           </g>
           <path d="M58 256h64m14 0h20" stroke="#85a49a" strokeWidth="2" strokeLinecap="round" opacity=".68"/>
         </svg>
-        <AuthForm onLogin={handleLogin} />
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", width: "100%" }}>
+          {pendingTvAuthCode !== null && (
+            <TvQrLoginBanner
+              code={pendingTvAuthCode}
+              onDismiss={() => setPendingTvAuthCode(null)}
+            />
+          )}
+          <AuthForm onLogin={handleLogin} />
+        </div>
         {/* Right middle sky: vintage hot-air balloon in clear starry sky & one lower-right cloud */}
         <svg className="harbor-chart" viewBox="0 0 460 320" aria-hidden="true" focusable="false" fill="none">
           <defs>
@@ -1658,6 +1695,10 @@ function App() {
             onThemeChange={setTheme}
             onWallpaperChange={setWallpaper}
             onOpenLogin={() => openPage("login")}
+            onOpenTvQrAuth={() => {
+              setPendingTvAuthCode(null);
+              setTvQrModalOpen(true);
+            }}
             onLogin={handleLogin}
             onLogout={handleLogout}
             onFolderCreated={handleFolderCreated}
@@ -1891,6 +1932,24 @@ function App() {
         onMoveItem={moveQueueItem}
         onClearQueue={clearQueue}
       />
+      <TvQrAuthModal
+        open={tvQrModalOpen}
+        initialCode={pendingTvAuthCode}
+        session={session}
+        theme={theme}
+        onClose={() => {
+          setTvQrModalOpen(false);
+          setPendingTvAuthCode(null);
+        }}
+        onRequireLogin={(code) => {
+          setPendingTvAuthCode(code);
+          setTvQrModalOpen(false);
+          openPage("login");
+        }}
+        onApproved={() => {
+          setPendingTvAuthCode(null);
+        }}
+      />
       {page !== "player" && (
         <TVFloatingDock
           connectedTv={connectedTv}
@@ -1948,6 +2007,7 @@ function SettingsPanel({
   onThemeChange,
   onWallpaperChange,
   onOpenLogin,
+  onOpenTvQrAuth,
   onLogin,
   onLogout,
   onFolderCreated,
@@ -1969,6 +2029,7 @@ function SettingsPanel({
   onThemeChange: (theme: "classic" | "glass") => void;
   onWallpaperChange: (wallpaper: WallpaperVariant) => void;
   onOpenLogin: () => void;
+  onOpenTvQrAuth: () => void;
   onLogin: (session: AdminSession) => void;
   onLogout: () => void;
   onFolderCreated: (payload: { folder: VaultFolder }) => void;
@@ -2120,6 +2181,23 @@ function SettingsPanel({
                   )}
                 </div>
               </div>
+
+              {session && (
+                <div className="settings-hub-card">
+                  <div className="tv-qr-settings-row">
+                    <div className="settings-hub-card-head tv-qr-settings-copy" style={{ marginBottom: 0 }}>
+                      <div>
+                        <h3>Вход на ТВ по QR-коду</h3>
+                        <p>Отсканируйте QR-код на экране телевизора или введите 6-значный код</p>
+                      </div>
+                    </div>
+                    <Button type="button" className="primary-button" onClick={onOpenTvQrAuth}>
+                      <QrCode size={16} aria-hidden="true" />
+                      <span>Войти на ТВ</span>
+                    </Button>
+                  </div>
+                </div>
+              )}
 
               {session && (
                 <div className="settings-hub-card">
