@@ -1,0 +1,1771 @@
+/* TV Remote, Playlist Queue & WebSocket UI — supports theme-classic and theme-glass on Web & Mobile */
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.topbar-actions .browse-account-button {
+  max-width: min(220px, 44vw);
+  flex-shrink: 0;
+}
+
+.tv-status-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  min-width: 0;
+  max-width: 240px;
+  padding: 0 13px;
+  border-radius: 10px;
+  border: 1px solid #ffffff1f;
+  background: #ffffff0d;
+  color: #e5e7eb;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background .16s, border-color .16s, color .16s;
+}
+
+.tv-status-pill-label,
+.player-tv-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.tv-status-pill:hover {
+  background: #ffffff18;
+  border-color: #ffffff36;
+}
+
+.theme-classic .tv-status-pill {
+  height: 38px;
+  border-radius: 6px;
+  background: #1c1c1c;
+  border: 1px solid #3b3b3b;
+  color: #d4d8dc;
+}
+
+.theme-classic .tv-status-pill:hover {
+  background: #262626;
+  border-color: #555;
+  color: #fff;
+}
+
+.tv-status-pill.has-tv,
+.tv-status-pill.connected {
+  border-color: #fca31155;
+}
+
+.theme-classic .tv-status-pill.has-tv,
+.theme-classic .tv-status-pill.connected {
+  border-color: #8c6427;
+  background: #241f17;
+  color: #f8ebd2;
+}
+
+.tv-status-pill.connected {
+  border-color: #fca31199;
+  background: #fca31120;
+}
+
+.tv-status-pill.has-tv svg,
+.tv-status-pill.connected svg {
+  color: #fca311;
+}
+
+.tv-status-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #fca311;
+  color: #14120e;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.tv-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #6b7280;
+  flex-shrink: 0;
+}
+
+.tv-status-dot.online {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px #22c55e28;
+}
+
+.tv-status-dot.connecting {
+  background: #f59e0b;
+}
+
+/* Video & Audio Card Cast Controls */
+.video-item,
+.shared-file-card {
+  position: relative;
+}
+
+.video-cast-card-actions {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity .16s ease, transform .16s ease;
+}
+
+.video-item:hover .video-cast-card-actions,
+.video-item:focus-within .video-cast-card-actions,
+.shared-file-card:hover .video-cast-card-actions,
+.shared-file-card:focus-within .video-cast-card-actions,
+.video-cast-card-actions.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.video-cast-card-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  min-width: 34px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid #ffffff26;
+  background: rgba(18, 18, 20, 0.8);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f3f4f6;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.video-cast-card-btn:hover {
+  background: rgba(252, 163, 17, 0.95);
+  border-color: #ffbe55;
+  color: #14120e;
+}
+
+.video-cast-card-btn:hover .tv-card-dot {
+  background: #14120e;
+}
+
+.tv-card-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex-shrink: 0;
+}
+
+/* Inline TV cast controls inside video card footer (keeps poster preview 100% unobstructed) */
+.video-info-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.video-info-footer > dl {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.video-cast-card-actions.inline,
+.video-list .video-item .video-cast-card-actions.inline,
+.file-list .video-item .video-cast-card-actions.inline {
+  position: static;
+  top: auto;
+  right: auto;
+  transform: none;
+  opacity: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-right: -4px;
+}
+
+.video-cast-card-actions.inline .video-cast-card-btn,
+.video-list .video-item .video-cast-card-actions.inline .video-cast-card-btn,
+.file-list .video-item .video-cast-card-actions.inline .video-cast-card-btn,
+.theme-glass .video-list .video-item .video-cast-card-actions.inline .video-cast-card-btn,
+.theme-glass .file-list .video-item .video-cast-card-actions.inline .video-cast-card-btn {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  color: #7d8590;
+  box-shadow: none;
+}
+
+.video-cast-card-actions.inline .video-cast-card-btn:hover,
+.video-list .video-item .video-cast-card-actions.inline .video-cast-card-btn:hover,
+.file-list .video-item .video-cast-card-actions.inline .video-cast-card-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: transparent;
+  color: #f3f4f6;
+}
+
+.theme-glass .video-cast-card-actions.inline .video-cast-card-btn {
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.theme-glass .video-cast-card-actions.inline .video-cast-card-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+/* List mode placement for audio shared-file cards */
+.file-list .shared-file-card .video-cast-card-actions {
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  opacity: 1;
+}
+
+.file-list .shared-file-card .video-cast-card-btn {
+  background: #232325;
+  border-color: #3b3b3d;
+}
+
+.theme-glass .file-list .shared-file-card .video-cast-card-btn {
+  background: #ffffff14;
+  border-color: #ffffff24;
+}
+
+.file-list .shared-file-card .video-cast-card-btn:hover {
+  background: #fca311;
+  border-color: #ffbe55;
+  color: #14120e;
+}
+
+/* In-queue state using Coolors trending palette: Persian Green (#2a9d8f) & Burnt Sienna (#e76f51) */
+.video-cast-card-btn.in-queue,
+.video-cast-card-actions.inline .video-cast-card-btn.in-queue,
+.video-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue,
+.file-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue,
+.file-list .shared-file-card .video-cast-card-btn.in-queue,
+.theme-glass .video-cast-card-actions.inline .video-cast-card-btn.in-queue,
+.theme-glass .video-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue,
+.theme-glass .file-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue,
+.theme-glass .file-list .shared-file-card .video-cast-card-btn.in-queue {
+  background: #2a9d8f;
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.video-cast-card-btn.in-queue:hover,
+.video-cast-card-actions.inline .video-cast-card-btn.in-queue:hover,
+.video-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue:hover,
+.file-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue:hover,
+.file-list .shared-file-card .video-cast-card-btn.in-queue:hover,
+.theme-glass .video-cast-card-actions.inline .video-cast-card-btn.in-queue:hover,
+.theme-glass .video-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue:hover,
+.theme-glass .file-list .video-item .video-cast-card-actions.inline .video-cast-card-btn.in-queue:hover,
+.theme-glass .file-list .shared-file-card .video-cast-card-btn.in-queue:hover {
+  background: #e76f51;
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+@media (hover: none), (max-width: 860px) {
+  .video-cast-card-actions:not(.inline) {
+    opacity: 1;
+    transform: none;
+  }
+  .video-cast-card-actions:not(.inline) .video-cast-card-btn {
+    height: 30px;
+    min-width: 30px;
+    padding: 0 7px;
+  }
+  .video-cast-card-actions.inline .video-cast-card-btn {
+    width: 26px;
+    min-width: 26px;
+    height: 26px;
+    border-radius: 6px;
+  }
+}
+
+/* Player Topbar Actions Group */
+.player-topbar-actions {
+  display: flex;
+  align-items: center;
+  justify-self: end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.player-tv-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  min-width: 0;
+  max-width: 240px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid #ffffff26;
+  background: #ffffff12;
+  color: #f3f4f6;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s, border-color .15s, color .15s;
+}
+
+.player-tv-button svg {
+  flex-shrink: 0;
+}
+
+.player-tv-button:hover {
+  background: #ffffff20;
+  border-color: #ffffff3d;
+}
+
+.player-tv-button.has-tv {
+  border-color: #fca31166;
+  background: #fca3111c;
+  color: #ffd38a;
+}
+
+.player-tv-button.has-tv:hover {
+  background: #fca31130;
+  border-color: #fca311aa;
+}
+
+.theme-classic .player-tv-button {
+  background: #222;
+  border: 1px solid #3b3b3b;
+  color: #ddd;
+  font-size: 12px;
+  border-radius: 6px;
+}
+
+.theme-classic .player-tv-button:hover {
+  background: #303030;
+  border-color: #555;
+  color: #fff;
+}
+
+.theme-classic .player-tv-button.has-tv {
+  background: #282115;
+  border-color: #8c6427;
+  color: #f7d69c;
+}
+
+.theme-classic .player-tv-button.has-tv:hover {
+  background: #332919;
+  border-color: #fca311;
+}
+
+.player-tv-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #fca311;
+  color: #14120e;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+@media (max-width: 640px) {
+  .browse-page .topbar {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 10px;
+    column-gap: 10px;
+  }
+  .browse-page .topbar > div:first-child {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+  .browse-page .topbar .topbar-actions {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    gap: 6px;
+  }
+  .browse-page .topbar-actions .tv-status-pill {
+    height: 36px;
+    max-width: min(170px, 50vw);
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .browse-page .topbar-actions .browse-account-button {
+    height: 36px;
+    min-height: 36px;
+    max-width: min(136px, 42vw);
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .player-topbar-actions {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .player-tv-button {
+    height: 38px;
+    min-height: 38px;
+    max-width: min(180px, calc(100vw - 172px));
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .tv-status-pill span:not(.tv-status-dot):not(.tv-status-pill-badge) {
+    font-size: 12px;
+  }
+}
+
+/* Video card "Now Playing on TV" subtle badge */
+.video-tv-live-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(14, 14, 17, 0.84);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f9fafb;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.video-list .video-item .video-tv-live-badge,
+.file-list .video-item .video-tv-live-badge {
+  top: 6px;
+  left: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: 10px;
+}
+
+/* Floating TV Queue Dock (always sits at the bottom, below back-to-top button) */
+.tv-floating-dock {
+  position: fixed;
+  right: max(20px, env(safe-area-inset-right));
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  max-width: min(420px, calc(100vw - 24px));
+  padding: 8px 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(20, 20, 24, 0.94);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: #f3f4f6;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52);
+  will-change: transform, opacity;
+  transition: transform .34s cubic-bezier(0.22, 1, 0.36, 1), opacity .24s ease;
+  animation: tvDockExpand .34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tv-floating-dock.swiping {
+  transition: none;
+  animation: none;
+}
+
+.tv-floating-dock.collapsing {
+  transform: translate3d(0, 28px, 0) scale(0.86);
+  opacity: 0;
+  transition: transform .21s cubic-bezier(0.4, 0, 1, 1), opacity .19s ease;
+  pointer-events: none;
+}
+
+.tv-dock-grabber {
+  display: none;
+}
+
+.tv-dock-collapse-btn {
+  display: none;
+}
+
+.tv-floating-dock-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.tv-floating-dock-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tv-floating-dock-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #fca31122;
+  color: #fca311;
+  flex-shrink: 0;
+}
+
+.tv-floating-dock-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tv-floating-dock-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-floating-dock-copy small {
+  font-size: 11.5px;
+  color: #9ca3af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-floating-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: #fca311;
+  color: #16130d;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background .15s, opacity .15s;
+}
+
+.tv-floating-dock-btn:hover:not(:disabled) {
+  background: #ffb63f;
+}
+
+.tv-floating-dock-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tv-floating-dock-btn.ghost {
+  width: 34px;
+  padding: 0;
+  background: #ffffff0f;
+  border-color: #ffffff1a;
+  color: #d1d5db;
+}
+
+.tv-floating-dock-btn.ghost:hover:not(:disabled) {
+  background: #ffffff1f;
+  color: #fff;
+}
+
+.tv-floating-dock-btn.ghost.danger {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.28);
+  color: #fca5a5;
+}
+
+.tv-floating-dock-btn.ghost.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.26);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fee2e2;
+}
+
+/* Collapsed TV Dock Floating Pill (mobile) */
+.tv-floating-dock-pill {
+  position: fixed;
+  left: max(14px, env(safe-area-inset-left));
+  bottom: max(14px, env(safe-area-inset-bottom));
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 44px;
+  padding: 0 12px 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(20, 20, 24, 0.92);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: #f3f4f6;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  cursor: pointer;
+  touch-action: pan-x;
+  will-change: transform, opacity;
+  transition: transform .3s cubic-bezier(0.22, 1, 0.36, 1), background .15s ease;
+  animation: tvDockPillPop .34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tv-floating-dock-pill.swiping {
+  transition: none;
+  animation: none;
+}
+
+.tv-floating-dock-pill:active {
+  transform: scale(0.95);
+}
+
+.tv-floating-dock-pill-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: rgba(252, 163, 17, 0.16);
+  color: #f5b841;
+  flex-shrink: 0;
+}
+
+.tv-floating-dock-pill-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #fca311;
+  color: #16130d;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.tv-floating-dock-pill-chevron {
+  color: #9ca3af;
+  flex-shrink: 0;
+}
+
+@media (max-width: 860px) {
+  .tv-floating-dock {
+    left: 12px;
+    right: 12px;
+    max-width: none;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    padding: 5px 10px 8px;
+    gap: 5px;
+    touch-action: pan-x;
+  }
+  .tv-dock-grabber {
+    display: block;
+    width: 30px;
+    height: 3.5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.2);
+    margin: 0 auto;
+  }
+  .tv-dock-collapse-btn {
+    display: inline-flex;
+  }
+}
+
+/* Modal / Mobile Bottom Sheet for TV Casting & Playlist Queue */
+.tv-cast-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 220;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transition: opacity .22s ease;
+  animation: tvOverlayFadeIn .2s ease-out;
+}
+
+.tv-cast-overlay.swiping {
+  transition: none;
+  animation: none;
+}
+
+.tv-cast-overlay.dismissing {
+  transition: opacity .22s ease;
+  animation: none;
+}
+
+.tv-cast-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 221;
+  transform: translate(-50%, -50%);
+  width: min(500px, calc(100vw - 24px));
+  max-height: min(88dvh, 720px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px;
+  border-radius: 18px;
+  border: 1px solid #343436;
+  background: #18181a;
+  color: #f3f4f6;
+  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.65), inset 0 1px rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+  animation: tvDialogPopIn .18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.tv-cast-dialog.theme-glass {
+  background: rgba(24, 25, 28, 0.86);
+  backdrop-filter: blur(26px);
+  -webkit-backdrop-filter: blur(26px);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.tv-cast-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  min-height: 0;
+  padding-right: 2px;
+}
+
+.tv-cast-sheet-handle {
+  display: none;
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: #ffffff2e;
+  margin: -4px auto 0;
+  flex-shrink: 0;
+}
+
+.tv-cast-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.tv-cast-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.tv-cast-icon-badge {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: #fca31122;
+  border: 1px solid #fca3114d;
+  color: #fca311;
+  flex-shrink: 0;
+}
+
+.tv-cast-title-wrap h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  color: #fff;
+  line-height: 1.25;
+}
+
+.tv-cast-subtitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+.tv-cast-close {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid #ffffff17;
+  background: #ffffff0a;
+  color: #9ca3af;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background .15s, color .15s;
+}
+
+.tv-cast-close:hover {
+  background: #ffffff17;
+  color: #fff;
+}
+
+.tv-cast-sheet-grip-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex-shrink: 0;
+}
+
+.tv-cast-controls-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex-shrink: 0;
+  max-height: 44dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+/* Section Labels inside modal */
+.tv-cast-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tv-cast-queue-section {
+  flex: 1 1 auto;
+  min-height: 150px;
+  overflow: hidden;
+}
+
+.tv-cast-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tv-cast-section-head h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: #9ca3af;
+}
+
+.tv-cast-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: none;
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: #9ca3af;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color .15s, background .15s;
+}
+
+.tv-cast-text-btn:hover {
+  color: #fff;
+  background: #ffffff10;
+}
+
+.tv-cast-text-btn.danger:hover {
+  color: #fca5a5;
+  background: #ef44441f;
+}
+
+/* Device selector pills */
+.tv-device-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tv-device-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid #323236;
+  background: #212124;
+  color: #e5e7eb;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s;
+}
+
+.tv-cast-dialog.theme-glass .tv-device-chip {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.tv-device-chip:hover {
+  border-color: #fca31177;
+  background: #282621;
+}
+
+.tv-device-chip.selected {
+  border-color: #fca311;
+  background: #fca31122;
+  color: #ffd996;
+}
+
+.tv-device-chip.selected svg {
+  color: #fca311;
+}
+
+/* Connected TV control bar (Disconnect / Stop on TV) */
+.tv-connected-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: #202321;
+  border: 1px solid #2f4236;
+}
+
+.tv-connected-bar-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #d1fae5;
+  font-weight: 550;
+}
+
+.tv-connected-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tv-small-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid #ffffff1c;
+  background: #ffffff0e;
+  color: #e5e7eb;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s;
+}
+
+.tv-small-action-btn:hover:not(:disabled) {
+  background: #ffffff1c;
+  color: #fff;
+}
+
+.tv-small-action-btn.danger {
+  border-color: #ef444445;
+  background: #ef44441a;
+  color: #fca5a5;
+}
+
+.tv-small-action-btn.danger:hover:not(:disabled) {
+  background: #ef444433;
+  border-color: #f8717188;
+  color: #fee2e2;
+}
+
+/* Selected item quick action card inside modal */
+.tv-cast-focus-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 13px;
+  background: #222225;
+  border: 1px solid #35353a;
+}
+
+.tv-cast-dialog.theme-glass .tv-cast-focus-card {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.tv-cast-video-preview {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.tv-cast-video-thumb {
+  position: relative;
+  width: 80px;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #141416;
+  display: grid;
+  place-items: center;
+  color: #fca311;
+}
+
+.tv-cast-video-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tv-cast-video-meta {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.tv-cast-video-meta strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f3f4f6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-cast-video-meta span {
+  font-size: 12px;
+  color: #9ca3af;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-cast-quick-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.tv-btn-primary,
+.tv-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, opacity .15s;
+}
+
+.tv-btn-primary {
+  background: #fca311;
+  border: 1px solid #ffbb4c;
+  color: #16130d;
+}
+
+.tv-btn-primary:hover:not(:disabled) {
+  background: #ffb73d;
+}
+
+.tv-btn-secondary {
+  background: #2b2b30;
+  border: 1px solid #404047;
+  color: #f3f4f6;
+}
+
+.tv-btn-secondary:hover:not(:disabled) {
+  background: #35353c;
+  border-color: #55555e;
+}
+
+.tv-btn-primary:disabled,
+.tv-btn-secondary:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+/* Reorderable Playlist Queue (independent scroll container) */
+.tv-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 5px;
+  border-radius: 12px;
+  background: #141417;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.tv-queue-list.is-reordering {
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.tv-cast-dialog.theme-glass .tv-queue-list {
+  background: rgba(0, 0, 0, 0.24);
+}
+
+.tv-queue-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 20px minmax(0, 1fr) auto;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  border: 0;
+  background: transparent;
+  transition: background .15s ease, opacity .15s ease;
+}
+
+.tv-queue-row:hover {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.tv-cast-dialog.theme-glass .tv-queue-row {
+  background: transparent;
+}
+
+.tv-cast-dialog.theme-glass .tv-queue-row:hover {
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.tv-queue-row.active {
+  background: #2b2722;
+}
+
+.tv-queue-row.active:hover {
+  background: #332e28;
+}
+
+.tv-cast-dialog.theme-glass .tv-queue-row.active {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.tv-cast-dialog.theme-glass .tv-queue-row.active:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.tv-queue-row.drag-shifting {
+  transition: transform 170ms cubic-bezier(0.2, 0.8, 0.2, 1), background .15s ease;
+  will-change: transform;
+}
+
+.tv-queue-row.dragging-active {
+  z-index: 6;
+  background: #2a2a30;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  transition: none;
+  will-change: transform;
+}
+
+.tv-queue-row.active.dragging-active {
+  background: #352f28;
+}
+
+.tv-cast-dialog.theme-glass .tv-queue-row.dragging-active {
+  background: rgba(46, 46, 52, 0.92);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+.tv-queue-grip {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #676e7a;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: color .14s ease, background .14s ease;
+}
+
+.tv-queue-row:hover .tv-queue-grip {
+  color: #9ba3b0;
+}
+
+.tv-queue-grip:active,
+.tv-queue-row.dragging-active .tv-queue-grip {
+  cursor: grabbing;
+  color: #ffffff;
+}
+
+.tv-queue-grip:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.tv-queue-index {
+  display: grid;
+  place-items: center;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: #7c838f;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.tv-queue-index.active {
+  color: #f5b841;
+}
+
+.tv-queue-play-trigger {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tv-queue-play-trigger:disabled {
+  cursor: default;
+}
+
+.tv-queue-thumb {
+  position: relative;
+  width: 60px;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #1c1c20;
+  border: 0;
+  display: grid;
+  place-items: center;
+  color: #8f96a0;
+  flex-shrink: 0;
+}
+
+.tv-queue-thumb.audio {
+  background: #24211b;
+  color: #f5b841;
+}
+
+.tv-queue-thumb.active {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.tv-queue-thumb.compact {
+  width: 54px;
+  border-radius: 7px;
+}
+
+.tv-queue-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.tv-queue-thumb-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(10, 10, 12, 0.54);
+  color: #ffffff;
+  opacity: 0;
+  transition: opacity .15s ease;
+}
+
+.tv-queue-play-trigger:hover:not(:disabled) .tv-queue-thumb-overlay,
+.tv-queue-play-trigger:focus-visible .tv-queue-thumb-overlay,
+.tv-queue-thumb-overlay.visible {
+  opacity: 1;
+}
+
+.tv-queue-thumb-overlay.active {
+  background: rgba(10, 10, 12, 0.48);
+  color: #f5b841;
+}
+
+.tv-eq-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2.5px;
+  height: 13px;
+}
+
+.tv-eq-bars i {
+  display: block;
+  width: 2.5px;
+  border-radius: 2px;
+  background: #f5b841;
+  animation: tvEqBounce 0.9s ease-in-out infinite;
+}
+
+.tv-eq-bars i:nth-child(1) {
+  height: 6px;
+  animation-delay: 0s;
+}
+
+.tv-eq-bars i:nth-child(2) {
+  height: 12px;
+  animation-delay: 0.2s;
+}
+
+.tv-eq-bars i:nth-child(3) {
+  height: 8px;
+  animation-delay: 0.4s;
+}
+
+.tv-eq-bars.mini {
+  gap: 2px;
+  height: 10px;
+}
+
+.tv-eq-bars.mini i {
+  width: 2px;
+}
+
+.tv-eq-bars.mini i:nth-child(1) {
+  height: 5px;
+}
+
+.tv-eq-bars.mini i:nth-child(2) {
+  height: 10px;
+}
+
+.tv-eq-bars.mini i:nth-child(3) {
+  height: 7px;
+}
+
+.tv-queue-item-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tv-queue-item-text strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: #d8dbe0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-queue-row:hover .tv-queue-item-text strong {
+  color: #f3f4f6;
+}
+
+.tv-queue-row.active .tv-queue-item-text strong {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.tv-queue-item-subrow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.tv-queue-playing-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #f5b841;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.tv-queue-playing-badge::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tv-queue-item-text small {
+  font-size: 11px;
+  color: #848b96;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes tvEqBounce {
+  0%, 100% { transform: scaleY(0.45); }
+  50% { transform: scaleY(1); }
+}
+
+.tv-queue-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.tv-queue-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9ca3af;
+  cursor: pointer;
+  transition: background .14s, color .14s;
+}
+
+.tv-queue-icon-btn:hover:not(:disabled) {
+  background: #ffffff14;
+  color: #fff;
+}
+
+.tv-queue-icon-btn.danger:hover:not(:disabled) {
+  background: #ef444424;
+  color: #fca5a5;
+}
+
+.tv-queue-icon-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.tv-queue-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+  flex-shrink: 0;
+}
+
+.tv-queue-footer > button {
+  flex: 1 1 160px;
+}
+
+/* Live Now Playing card when TV plays a video started directly on TV */
+.tv-now-playing-card {
+  display: grid;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: #26231e;
+  border: 0;
+}
+
+.tv-cast-dialog.theme-glass .tv-now-playing-card {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.tv-now-playing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tv-now-playing-origin {
+  font-size: 11px;
+  font-weight: 500;
+  color: #8f96a0;
+}
+
+.tv-now-playing-body {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.tv-now-playing-body .tv-queue-item-text strong {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Empty state when no TVs or empty queue */
+.tv-cast-empty {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 7px;
+  padding: 20px 14px;
+  border-radius: 12px;
+  border: 0;
+  background: #141417;
+}
+
+.tv-cast-dialog.theme-glass .tv-cast-empty {
+  background: rgba(0, 0, 0, 0.24);
+  border: 0;
+}
+
+.tv-cast-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #27272b;
+  color: #9ca3af;
+  margin-bottom: 2px;
+}
+
+.tv-cast-empty strong {
+  font-size: 14px;
+  color: #e5e7eb;
+}
+
+.tv-cast-empty p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #9ca3af;
+  max-width: 320px;
+}
+
+.tv-cast-error {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #3a181b;
+  border: 1px solid #7f2d33;
+  color: #fca5a5;
+  font-size: 12.5px;
+}
+
+/* Floating Toast Notification */
+.vault-live-toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(22px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 240;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(460px, calc(100vw - 28px));
+  padding: 11px 16px;
+  border-radius: 12px;
+  border: 1px solid #3c3c42;
+  background: rgba(24, 24, 27, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #f3f4f6;
+  font-size: 13px;
+  font-weight: 550;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  animation: tvToastSlideUp .2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.vault-live-toast svg {
+  color: #fca311;
+  flex-shrink: 0;
+}
+
+.vault-live-toast.success svg {
+  color: #4ade80;
+}
+
+.vault-live-toast span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Mobile bottom sheet layout */
+@media (max-width: 640px) {
+  .tv-cast-dialog {
+    top: auto;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    transform: translate3d(0, 0, 0);
+    width: 100%;
+    max-height: 88dvh;
+    padding: 10px 16px calc(18px + env(safe-area-inset-bottom));
+    border-radius: 20px 20px 0 0;
+    border-bottom: 0;
+    will-change: transform;
+    transition: transform .34s cubic-bezier(0.22, 1, 0.36, 1);
+    animation: tvSheetSlideUp .34s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .tv-cast-dialog.swiping {
+    transition: none;
+    animation: none;
+  }
+
+  .tv-cast-dialog.dismissing {
+    transition: transform .22s cubic-bezier(0.32, 0.72, 0, 1);
+    animation: none;
+  }
+
+  .tv-cast-sheet-grip-zone {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 2px;
+    touch-action: pan-x;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .tv-cast-queue-head {
+    touch-action: pan-x;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .tv-cast-controls-block {
+    gap: 10px;
+    max-height: 40dvh;
+  }
+
+  .tv-cast-sheet-handle {
+    display: block;
+    margin-bottom: 0;
+  }
+
+  .tv-cast-quick-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .tv-queue-grip {
+    width: 28px;
+    height: 38px;
+    color: #848c98;
+  }
+
+  .tv-queue-index {
+    display: none;
+  }
+
+  .tv-queue-row {
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 6px 6px 6px 4px;
+  }
+
+  .tv-queue-play-trigger {
+    gap: 8px;
+  }
+
+  .tv-queue-thumb {
+    width: 50px;
+    border-radius: 6px;
+  }
+
+  .tv-queue-icon-btn {
+    width: 26px;
+    height: 26px;
+  }
+}
+
+@keyframes tvOverlayFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes tvDialogPopIn {
+  from { opacity: 0; transform: translate(-50%, -47%) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
+@keyframes tvSheetSlideUp {
+  from { transform: translate3d(0, 100%, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+
+@keyframes tvToastSlideUp {
+  from { opacity: 0; transform: translate(-50%, 12px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@keyframes tvDockExpand {
+  0% { opacity: 0; transform: translate3d(0, 22px, 0) scale(0.92); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@keyframes tvDockPillPop {
+  0% { opacity: 0; transform: translate3d(0, 16px, 0) scale(0.74); }
+  65% { opacity: 1; transform: translate3d(0, -2px, 0) scale(1.04); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
